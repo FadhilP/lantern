@@ -1,12 +1,15 @@
 //! `outline`: what is in this file? Symbols nested by line range and by container.
 
+use std::path::Path;
+
 use rusqlite::OptionalExtension;
 use serde::Serialize;
 
 use super::{Opened, Page, PageRequest, PathFilter, signature, validate_limit};
 use crate::error::{Error, Result};
-use crate::extract::SymbolKind;
-use crate::language::FileFlags;
+use crate::extract::{self, SymbolKind};
+use crate::fsmeta::{self, Content};
+use crate::language::{FileFlags, Language};
 use crate::paths;
 use crate::store::shard;
 
@@ -31,11 +34,13 @@ pub struct OutlineNode {
     pub children: Vec<OutlineNode>,
 }
 
-/// `file` is relative to the directory `base` of the root.
+/// `file` is relative to the directory `base` of the root. A file on the disk that the index
+/// lacks, such as an ignored one, is parsed from the disk.
 pub(crate) fn run(
     opened: &Opened,
     base: &str,
     file: &str,
+    max_file_size: u64,
     request: &PageRequest,
 ) -> Result<Outline> {
     validate_limit(request)?;
@@ -64,7 +69,15 @@ pub(crate) fn run(
                 "{shown} is binary or larger than --max-file-size, so it has no outline"
             )));
         }
-        None => return Err(not_indexed(opened, &full, &shown)?),
+        None => {
+            let on_disk = opened.root.join(&full);
+            if on_disk.is_file() {
+                let mut outline = from_disk(&on_disk, &shown, max_file_size, request)?;
+                outline.path = full;
+                return Ok(outline);
+            }
+            return Err(not_indexed(opened, &full, &shown)?);
+        }
     };
     let mut statement = opened.conn.prepare(
         "SELECT n.name, s.kind, s.line, s.end_line, s.container
@@ -96,6 +109,65 @@ pub(crate) fn run(
         path: full,
         language,
         symbols,
+    })
+}
+
+/// The outline of a file that no index holds, parsed from the disk and not stored.
+pub(crate) fn from_disk(
+    path: &Path,
+    shown: &str,
+    max_file_size: u64,
+    request: &PageRequest,
+) -> Result<Outline> {
+    validate_limit(request)?;
+    let stat = fsmeta::lstat(path).map_err(|error| Error::io(path, &error))?;
+    let text = match fsmeta::read_stable(path, &stat, max_file_size)? {
+        Content::Text(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Content::Binary | Content::TooLarge => {
+            return Err(Error::failure(format!(
+                "{shown} is binary or larger than --max-file-size, so it has no outline"
+            )));
+        }
+        Content::Unreadable => {
+            return Err(Error::failure(format!(
+                "{shown} could not be opened (access denied or locked), so it has no outline"
+            )));
+        }
+    };
+    let language = Language::detect(shown, &text);
+    let extraction = language.map(|language| extract::extract(language, &text));
+    let lines: Vec<&str> = text.lines().collect();
+    let mut symbols: Vec<extract::Symbol> = extraction
+        .as_ref()
+        .map(|extraction| extraction.symbols.clone())
+        .unwrap_or_default();
+    symbols.sort_by_key(|symbol| (symbol.line, std::cmp::Reverse(symbol.end_line), symbol.col));
+    let flat = symbols
+        .into_iter()
+        .map(|symbol| OutlineNode {
+            signature: signature(&lines, symbol.line, request.line_chars),
+            name: symbol.name,
+            kind: symbol.kind,
+            line: symbol.line,
+            end_line: symbol.end_line,
+            container: symbol.container,
+            children: Vec::new(),
+        })
+        .collect();
+    let hash = blake3::hash(text.as_bytes()).to_hex();
+    let mut page = super::page(
+        &hash[..16],
+        &format!("outline:{shown}"),
+        request,
+        nest(flat),
+    )?;
+    if page.rows.is_empty() && extraction.is_some_and(|extraction| extraction.timed_out) {
+        page.incomplete.unparsed_files = 1;
+    }
+    Ok(Outline {
+        path: shown.to_owned(),
+        language: language.map(|language| language.name().to_owned()),
+        symbols: page,
     })
 }
 

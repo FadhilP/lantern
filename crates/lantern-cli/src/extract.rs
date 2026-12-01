@@ -213,7 +213,7 @@ pub(crate) fn extract(language: Language, source: &str) -> Extraction {
     if cancelled.get() {
         return timed_out();
     }
-    tags.finish(source)
+    tags.finish(source, ValueUses::of(language))
 }
 
 fn over(deadline: Instant, cancelled: &Cell<bool>) -> ControlFlow<()> {
@@ -317,6 +317,8 @@ enum Role {
     Definition(SymbolKind),
     Reference(RefKind),
     Scope,
+    /// A parameter or local variable, whose value uses are dropped.
+    Local,
     Container,
     Other,
 }
@@ -328,6 +330,9 @@ impl Role {
         }
         if capture == "scope" {
             return Self::Scope;
+        }
+        if capture == "local" {
+            return Self::Local;
         }
         if capture == "container" {
             return Self::Container;
@@ -374,6 +379,26 @@ struct Tags {
     definitions: Vec<RawDefinition>,
     references: Vec<RawReference>,
     scopes: Vec<RawScope>,
+    locals: Vec<Range<usize>>,
+}
+
+/// Which value uses a file keeps. The rest would fill the index with locals and parameters.
+#[derive(Debug, Clone, Copy)]
+enum ValueUses {
+    /// Names the file defines or imports by name.
+    Known,
+    /// Names that are not a parameter or local of the file: a Dart import brings in a whole
+    /// library, and Java reaches constants through their class or a static import.
+    NotLocal,
+}
+
+impl ValueUses {
+    fn of(language: Language) -> Self {
+        match language {
+            Language::Dart | Language::Java => Self::NotLocal,
+            _ => Self::Known,
+        }
+    }
 }
 
 const MAX_NAME_BYTES: usize = 256;
@@ -387,7 +412,7 @@ impl Tags {
             match roles[capture.index as usize] {
                 Role::Name if name.is_none() => name = Some(capture.node),
                 Role::Container if container.is_none() => container = Some(capture.node),
-                Role::Definition(_) | Role::Reference(_) | Role::Scope => {
+                Role::Definition(_) | Role::Reference(_) | Role::Scope | Role::Local => {
                     tagged = Some((roles[capture.index as usize], capture.node));
                 }
                 _ => {}
@@ -430,6 +455,7 @@ impl Tags {
                 name: name.byte_range(),
                 node: node.byte_range(),
             }),
+            Role::Local => self.locals.push(name.byte_range()),
             Role::Name | Role::Container | Role::Other => {}
         }
     }
@@ -446,9 +472,14 @@ impl Tags {
             .iter()
             .map(|definition| definition.name.clone())
             .collect();
-        // One reference per name; a specific kind beats the generic type capture.
+        // One reference per name; a call beats a value use, and both beat the generic type capture.
+        let rank = |kind: RefKind| match kind {
+            RefKind::Type => 2,
+            RefKind::Value => 1,
+            _ => 0,
+        };
         self.references
-            .sort_by_key(|reference| (reference.name.start, reference.kind == RefKind::Type));
+            .sort_by_key(|reference| (reference.name.start, rank(reference.kind)));
         self.references
             .dedup_by_key(|reference| reference.name.clone());
         self.references.retain(|reference| {
@@ -458,29 +489,32 @@ impl Tags {
         });
     }
 
-    /// A value use counts only for a name the file defines or imports; the rest are locals and
-    /// parameters, which would fill the index.
-    fn keep_known_values(&mut self, source: &str) {
+    fn keep_values(&mut self, source: &str, uses: ValueUses) {
         let text = |range: &Range<usize>| source[range.clone()].trim();
-        let known: HashSet<&str> = self
-            .definitions
-            .iter()
-            .map(|definition| text(&definition.name))
-            .chain(
-                self.references
-                    .iter()
-                    .filter(|reference| reference.kind == RefKind::Import)
-                    .map(|reference| text(&reference.name)),
-            )
-            .collect();
+        let listed: HashSet<&str> = match uses {
+            ValueUses::Known => self
+                .definitions
+                .iter()
+                .map(|definition| text(&definition.name))
+                .chain(
+                    self.references
+                        .iter()
+                        .filter(|reference| reference.kind == RefKind::Import)
+                        .map(|reference| text(&reference.name)),
+                )
+                .collect(),
+            ValueUses::NotLocal => self.locals.iter().map(text).collect(),
+        };
+        let keep_listed = matches!(uses, ValueUses::Known);
         self.references.retain(|reference| {
-            reference.kind != RefKind::Value || known.contains(text(&reference.name))
+            reference.kind != RefKind::Value
+                || listed.contains(text(&reference.name)) == keep_listed
         });
     }
 
-    fn finish(mut self, source: &str) -> Extraction {
+    fn finish(mut self, source: &str, uses: ValueUses) -> Extraction {
         self.dedup();
-        self.keep_known_values(source);
+        self.keep_values(source, uses);
         self.definitions.sort_by_key(|definition| {
             (
                 definition.node.start,
@@ -824,6 +858,40 @@ mod tests {
                 ("Row".to_owned(), "call", page.clone()),
                 ("pick".to_owned(), "value", page.clone()),
                 ("save".to_owned(), "value", page),
+            ]
+        );
+    }
+
+    #[test]
+    fn dart_and_java_values_are_references_unless_a_parameter_or_local_has_the_name() {
+        let dart = "class Page {\n  void load(id) {\n    final v = BELI_LAGI;\n    dio.post(PRODUCT_URL, data: payload, opt: Consts.TIMEOUT);\n    run(onDone, id);\n    if (widget.section == WIDGET_A) {}\n    Consts.reset();\n    return v;\n  }\n}\n";
+        let load = Some("load".to_owned());
+        assert_eq!(
+            references(Language::Dart, dart),
+            vec![
+                ("BELI_LAGI".to_owned(), "value", load.clone()),
+                ("post".to_owned(), "call", load.clone()),
+                ("PRODUCT_URL".to_owned(), "value", load.clone()),
+                ("payload".to_owned(), "value", load.clone()),
+                ("TIMEOUT".to_owned(), "value", load.clone()),
+                ("run".to_owned(), "call", load.clone()),
+                ("onDone".to_owned(), "value", load.clone()),
+                ("WIDGET_A".to_owned(), "value", load.clone()),
+                ("reset".to_owned(), "call", load),
+            ]
+        );
+        let java = "class S {\n  void f(String id) {\n    String v = Config.SHOPEE;\n    svc.getById(Config.OTHER, LOCAL_K, id, v);\n    list.forEach(this::handle);\n    if (this.s == Status.ACTIVE) {}\n  }\n}\n";
+        let f = Some("f".to_owned());
+        assert_eq!(
+            references(Language::Java, java),
+            vec![
+                ("SHOPEE".to_owned(), "value", f.clone()),
+                ("getById".to_owned(), "call", f.clone()),
+                ("OTHER".to_owned(), "value", f.clone()),
+                ("LOCAL_K".to_owned(), "value", f.clone()),
+                ("forEach".to_owned(), "call", f.clone()),
+                ("handle".to_owned(), "value", f.clone()),
+                ("ACTIVE".to_owned(), "value", f),
             ]
         );
     }

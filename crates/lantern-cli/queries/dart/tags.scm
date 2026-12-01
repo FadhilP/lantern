@@ -95,3 +95,31 @@
 
 (combinator "show" (identifier) @name) @reference.import
 (import_specification alias: (identifier) @name) @reference.import
+
+; A name passed, stored, compared, or returned as a value. extract.rs drops the names of
+; parameters and locals (`@local`).
+(arguments (identifier) @name @reference.value)
+(named_argument (identifier) @name @reference.value)
+(initialized_variable_declaration value: (identifier) @name @reference.value)
+(static_final_declaration value: (identifier) @name @reference.value)
+(initialized_identifier value: (identifier) @name @reference.value)
+(assignment_expression right: (identifier) @name @reference.value)
+(return_statement (identifier) @name @reference.value)
+(function_body (identifier) @name @reference.value)
+(list_literal (identifier) @name @reference.value)
+(set_or_map_literal (identifier) @name @reference.value)
+(map_element key: (identifier) @name @reference.value)
+(map_element value: (identifier) @name @reference.value)
+(equality_expression (identifier) @name @reference.value)
+(constant_pattern (identifier) @name @reference.value)
+; `Colors.red`, `Api.timeout`: a member of a type, read; a call to it is a call instead
+((member_expression object: (identifier) @_type property: (identifier) @name @reference.value)
+  (#match? @_type "^[A-Z]"))
+
+(formal_parameter (identifier) @name @local)
+(formal_parameter name: (identifier) @name @local)
+(initialized_variable_declaration name: (identifier) @name @local)
+(catch_clause exception: (identifier) @name @local)
+(catch_clause stack_trace: (identifier) @name @local)
+(for_statement name: (identifier) @name @local)
+(variable_pattern name: (identifier) @name @local)

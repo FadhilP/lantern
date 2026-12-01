@@ -7,7 +7,7 @@ lantern index   [PATH] [--rebuild] [--force]
 lantern status  [PATH]
 lantern prune
 lantern symbols [query]...[--kind K,...] [--language L] [--path GLOB]... [--include-generated] [--body [N]] [--fuzzy]
-lantern code    <pattern> | -e <pattern> [--regex] [--case-sensitive] [--path GLOB]... [--language L]
+lantern code    <pattern> | -e <pattern> [--regex] [--case-sensitive] [-w] [--path GLOB]... [--language L]
                           [--per-file N | -l] [--context N] [--sort relevance|path] [--include-generated]
 lantern refs    <name>... [--kind call|type|import|implementation|value,...] [--path GLOB]... [--include-generated]
 lantern graph   <name>... [--direction callers|callees|both] [--depth N] [--max-nodes N]
@@ -16,7 +16,7 @@ lantern outline <file>...
 lantern changes [RANGE]   [--path GLOB]... [--diff [NAME]]
 ```
 
-The list commands (`symbols`, `code`, `refs`, `outline`, `changes`) also take `--limit`, `--cursor`, `--stale-ok`, and `--max-bytes`.
+The list commands (`symbols`, `code`, `refs`, `outline`, `changes`) also take `--limit`, `--cursor`, `--stale-ok`, and `--max-bytes`. A flag given twice keeps its last value (`--body --body 20`); `--path` and `--kind` add up.
 
 ## Global options
 
@@ -90,13 +90,15 @@ Search over definitions by exact name, prefix, initials, or substring; a query w
 - `--kind`: `function`, `method`, `class`, `interface`, `struct`, `enum`, `trait`, `type`, `module`, `constant`, `variable`, `field`. Separate several with commas (`--kind class,interface`).
 - `--language`: `c`, `cpp`, `csharp`, `dart`, `go`, `java`, `javascript` (includes `.jsx` files), `php`, `python`, `ruby`, `rust`, `typescript` (also selects `tsx`), `tsx`.
 
-Row: `name, kind, container, path, line, end_line, signature, body?`. `body` is `{line, text}`: the first line number and the source lines. Default limit 30.
+Row: `name, kind, container, path, line, end_line, signature, body?`. `body` is `{line, text}`: the first line number, and `text`, an array of the source lines. Default limit 30.
 
 ### `code <pattern>`
 
-Line search. The pattern is a literal unless `--regex` is set (Rust `regex` syntax). Matching is case-insensitive unless `--case-sensitive` is set. A regex matches within one line. Alternation is `a|b`; grep's `a\|b` matches a literal `|`. A literal pattern with `|` between two characters other than spaces (`load|save`, not `a | b` or `a\|b`) that matches nothing is searched again with each part between `|` as a literal alternative. The page then has `"alternatives": [parts]`, and the text output has a line `-- no literal match; ...`. The cursor of such a page resumes the same search.
+Line search. The pattern is a literal unless `--regex` is set (Rust `regex` syntax). Matching is case-insensitive unless `--case-sensitive` is set. A regex matches within one line. Alternation is `a|b`; grep's `a\|b` matches a literal `|`. A literal pattern with `|` between two characters other than spaces (`load|save`, not `a | b` or `a\|b`) that matches nothing is searched again with each part between `|` as a literal alternative. The page then has `"alternatives": [parts]`, and the text output has a line `-- no literal match; ...`. The cursor of such a page resumes the same search. A `--regex` pattern with a syntax error (`load(|save(` has an unclosed group) is searched as literal text instead: the parts between `|` or grep's `\|` are alternatives, and an escaped punctuation character such as `\(` stands for itself. The page then has `alternatives` and `"invalid_regex": "<kind>"`, and the text output starts with `-- invalid regex (<kind>); ...`. When the literal parts match nothing, the regex error stands.
 
-- `-e <pattern>` gives the pattern as an option, also when it starts with `-` (`-e --flag`).
+- `-e <pattern>` gives the pattern as an option, also when it starts with `-` (`-e --flag`). An unknown argument that starts with `-` is a usage error whose tip names `-e`.
+- `-w`/`--word` matches only where no word character comes right before or after the match, as `rg -w` does: `-w KEY` skips `KEY_LONG`.
+- `--case-sensitive` also takes `=true` or `=false`.
 - `-i` and `-n` are accepted and change nothing, since matching already ignores case and every match shows its line number.
 - An empty pattern (`""`) matches every line, as in grep, so `code "" -l --path GLOB` lists the indexed text files that the glob matches.
 
@@ -108,7 +110,7 @@ Row (one per file): `path, match_count, matches: [{line, column, text, before?, 
 
 ### `refs <name>...`
 
-References to an exact, case-sensitive name. With several names, each page follows a `== NAME` line in the text output; `--json` and `--cursor` take one name. `--kind call|type|import|implementation|value` filters them; separate several with commas (`--kind call,import`). Every language records `call` references; in Rust, also calls inside macro arguments (`assert_eq!(parse(x), 1)`). `type` references cover every type use in Dart, Go, Rust, and TypeScript/TSX; in C#, C++, Java, JavaScript, and PHP they cover only `new X` (C# also variable types and generic constraints). `import` references exist only for Dart and JavaScript/TypeScript/TSX. `implementation` references (base classes, interfaces, mixins, trait impls) exist in every language except C and Go. `value` references (JavaScript/TypeScript/TSX only) are a name passed or stored as a value, such as a callback in `onSave={save}`, `list.map(toOption)`, or `{ run: start }`; they are kept only for a name that the file defines or imports. Find other type uses and imports with `lantern code`.
+References to an exact, case-sensitive name. With several names, each page follows a `== NAME` line in the text output; `--json` and `--cursor` take one name. `--kind call|type|import|implementation|value` filters them; separate several with commas (`--kind call,import`). Every language records `call` references; in Rust, also calls inside macro arguments (`assert_eq!(parse(x), 1)`). `type` references cover every type use in Dart, Go, Rust, and TypeScript/TSX; in C#, C++, Java, JavaScript, and PHP they cover only `new X` (C# also variable types and generic constraints). `import` references exist only for Dart and JavaScript/TypeScript/TSX. `implementation` references (base classes, interfaces, mixins, trait impls) exist in every language except C and Go. `value` references are a name passed, stored, compared, or returned as a value. In JavaScript/TypeScript/TSX (a callback in `onSave={save}`, `list.map(toOption)`, or `{ run: start }`) they are kept only for a name that the file defines or imports. In Dart and Java they cover arguments, assignments, returns, comparisons, and collection elements, plus a member read from a type (`Status.ACTIVE`, `Colors.red`) and Java method references (`Mapper::toDto`); a name that the file declares as a parameter or local variable is left out. Other languages record none. Find other uses with `lantern code -w`.
 
 Row: `path, line, column, kind, text, enclosing`. `enclosing` is `{name, container, kind}` of the innermost definition around the reference; it is left out at the top level. The page has `"resolution": "name"`.
 
@@ -133,7 +135,7 @@ An edge's `line` is in the file of its `from` node. `unresolved` lists called na
 
 ### `outline <file>...`
 
-The symbols of one file, nested by line range. A member on the line of its container (`enum E { A, B }`) nests in it. A method defined outside its type (a Rust `impl`, a Go receiver) nests under the type when the type comes first in the file, so it can print before symbols on earlier lines; otherwise symbols are in line order. `file` is relative to the current directory, or absolute. A page holds top-level symbols, each with all of its `children`. Several files run one after another, each page under a `== <file>` line; `--json` and `--cursor` take one file.
+The symbols of one file, nested by line range. A member on the line of its container (`enum E { A, B }`) nests in it. A method defined outside its type (a Rust `impl`, a Go receiver) nests under the type when the type comes first in the file, so it can print before symbols on earlier lines; otherwise symbols are in line order. `file` is relative to the current directory, or absolute. A file that no index holds (outside the root, ignored, or under a folder that a query does not index) is parsed from the disk, and nothing is stored; `--max-file-size` and the binary check still apply. A page holds top-level symbols, each with all of its `children`. Several files run one after another, each page under a `== <file>` line; `--json` and `--cursor` take one file.
 
 Row: `name, kind, line, end_line, signature, children?`. The page also has `path` and `language`. Default limit 100.
 
@@ -192,7 +194,7 @@ Without `--json`, list commands and `graph` print compact text for agents and pe
 - `outline`: `line-end_line kind name`, indented two spaces per nesting level.
 - `changes`: a heading line per file, `path (status, +added -removed, why unparsed)` with the parts that apply (`renamed from OLD`, `copied from OLD`). With `--diff`, the file's own `+line:text` and `-line:text` lines follow. Then `  status kind Container.name line-end_line (+added -removed)` per definition, with `from PATH:LINE` or `to PATH:LINE` before the counts for a moved one, and with `--diff` its lines.
 - `graph`: one line per node, `id kind Container.name path:line`, with roots marked `(root)`. Then one line per edge, `from -> to kind at line N`, where line N is in the file of the `from` node. Then `unresolved: ...`.
-- `no results` means nothing matched. With `--json`, an empty page or graph carries the same hint in a `hint` field. For `symbols`, `refs`, and `graph`, a hint follows with the `lantern code` command that finds the name as text, since fields, keys, and strings are not recorded as definitions or references. For `symbols Container.name` when other containers define the name, the hint lists them instead. For a literal `code` pattern with regex syntax (`a|b`, `getStats\(`), the hint says to add `--regex`. When the pattern has grep's `\|`, with or without `--regex`, the hint says to write `a|b`. For `outline`, a hint follows when no parser covers the file type (CSS, HTML), so a file with no symbols stays apart from a file Lantern cannot outline. When `--path` matches no indexed file, the hint says so: ignored files are not indexed. For `changes`, the hint says there are no changes, or no changed file or definition matches.
+- `no results` means nothing matched. With `--json`, an empty page or graph carries the same hint in a `hint` field. For `symbols`, `refs`, and `graph`, a hint follows with the `lantern code -w` command that finds the name as text, since fields, keys, and strings are not recorded as definitions or references. For `symbols Container.name` when other containers define the name, the hint lists them instead. For a literal `code` pattern with regex syntax (`a|b`, `getStats\(`), the hint says to add `--regex`. When the pattern has grep's `\|`, with or without `--regex`, the hint says to write `a|b`. For `outline`, a hint follows when no parser covers the file type (CSS, HTML), so a file with no symbols stays apart from a file Lantern cannot outline. When `--path` matches no indexed file, the hint says so: ignored files are not indexed. For `changes`, the hint says there are no changes, or no changed file or definition matches.
 - A first line `-- more: --cursor <value>` means more rows exist. `-- truncated` as the first line of a graph means `--max-nodes` or `--max-bytes` cut it. A graph line `-- shared names: X (N), ...` gives `shared_names`. These lines come first, so `| head` cannot cut them off.
 
-`index`, `status`, and `prune` print their report as indented JSON. Errors print as `lantern: <message>`. When `outline` gets a path that is not in the index, the error lists up to 5 indexed files with the same file name. For a folder, a usage error lists up to 10 indexed files in it. For a regex with an unclosed group, the error says to write `\(` for a literal `(`. `-C` takes a directory; `-C 3` with no directory `3` is a usage error that points to `--context 3`.
+`index`, `status`, and `prune` print their report as indented JSON. Errors print as `lantern: <message>`. When `outline` gets a path that does not exist, the error lists up to 5 indexed files with the same file name. For a folder, a usage error lists up to 10 indexed files in it. For a regex with an unclosed group whose literal parts match nothing, the error says to write `\(` for a literal `(`. `-C` takes a directory; `-C 3` with no directory `3` is a usage error that points to `--context 3`.

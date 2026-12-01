@@ -34,7 +34,7 @@ use crate::limits::{
     MAX_LINE_CHARS, TEXT_LINE_CHARS,
 };
 use crate::output::Printer;
-use crate::query::code::{CodeQuery, CodeSort, looks_like_regex};
+use crate::query::code::{CodeQuery, CodeSort, Fallback, looks_like_regex};
 use crate::query::graph::{Direction, GraphQuery};
 use crate::query::refs::RefsQuery;
 use crate::query::symbols::{SymbolQuery, split_qualified};
@@ -46,7 +46,9 @@ use crate::store::shard::Incomplete;
 #[command(
     name = "lantern",
     version,
-    about = "Read-only code discovery for large codebases"
+    about = "Read-only code discovery for large codebases",
+    // Agents repeat a flag with a new value, as in `--body --body 200`.
+    args_override_self = true
 )]
 struct Cli {
     /// Run as if started in this directory.
@@ -149,8 +151,12 @@ struct CodeArgs {
     dash_pattern: Option<String>,
     #[arg(long)]
     regex: bool,
-    #[arg(long)]
+    /// Also takes `=true` or `=false`.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
     case_sensitive: bool,
+    /// Match only where the pattern is not part of a longer word, like grep -w.
+    #[arg(short = 'w', long)]
+    word: bool,
     /// Accepted from grep habit; matching already ignores case.
     #[arg(short = 'i', long, hide = true, conflicts_with = "case_sensitive")]
     ignore_case: bool,
@@ -276,7 +282,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(error) => {
-            let message = error.render().to_string();
+            let message = usage_message(&error);
             output::print_error(json_requested, "usage", message.trim());
             return ExitCode::from(2);
         }
@@ -330,6 +336,35 @@ fn run(cli: Cli, printer: &Printer) -> Result<(), Error> {
             })
         }
     }
+}
+
+/// Clap's tip for an unknown `--text` under `code` is `-- --text`, which makes every later flag
+/// a pattern too; `-e` takes just the one pattern.
+fn usage_message(error: &clap::Error) -> String {
+    use clap::error::{ContextKind, ContextValue};
+    let message = error.render().to_string();
+    let Some(ContextValue::String(argument)) = error.get(ContextKind::InvalidArg) else {
+        return message;
+    };
+    let under_code = message
+        .lines()
+        .any(|line| line.starts_with("Usage:") && line.split_whitespace().nth(2) == Some("code"));
+    let unknown_dash =
+        error.kind() == clap::error::ErrorKind::UnknownArgument && argument.starts_with('-');
+    if !(under_code && unknown_dash) {
+        return message;
+    }
+    let mut lines: Vec<String> = message
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("tip: to pass"))
+        .map(str::to_owned)
+        .collect();
+    let tip = format!(
+        "  tip: to search for text that starts with `-`, use -e: lantern code -e '{argument}'"
+    );
+    lines.splice(1..1, [String::new(), tip]);
+    lines.dedup_by(|next, previous| next.trim().is_empty() && previous.trim().is_empty());
+    lines.join("\n")
 }
 
 fn start_dir(cwd: Option<PathBuf>) -> Result<PathBuf, Error> {
@@ -498,6 +533,7 @@ fn code(lantern: &Lantern, cwd: &Path, printer: &Printer, args: CodeArgs) -> Res
         dash_pattern,
         regex,
         case_sensitive,
+        word,
         ignore_case: _,
         line_number: _,
         path,
@@ -516,6 +552,7 @@ fn code(lantern: &Lantern, cwd: &Path, printer: &Printer, args: CodeArgs) -> Res
         pattern,
         regex,
         case_sensitive,
+        word,
         path,
         language,
         per_file: if files { 0 } else { per_file },
@@ -533,28 +570,41 @@ fn code(lantern: &Lantern, cwd: &Path, printer: &Printer, args: CodeArgs) -> Res
         unparsed_files: 0,
         ..found.page.incomplete
     });
-    let tried_alternatives = !found.alternatives.is_empty();
-    let empty = match code_empty(&query, tried_alternatives) {
+    let fallback = found.fallback.as_ref();
+    let empty = match code_empty(&query, fallback.is_some()) {
         base if note.is_empty() => base.to_owned(),
         "no results" => format!("no results;{note}"),
         base => format!("{base}.{note}"),
     };
-    let extra = if tried_alternatives {
-        vec![("alternatives", serde_json::json!(found.alternatives))]
-    } else {
-        Vec::new()
-    };
+    let mut extra = Vec::new();
+    if let Some(fallback) = fallback {
+        extra.push(("alternatives", serde_json::json!(fallback.parts)));
+        if let Some(kind) = &fallback.invalid_regex {
+            extra.push(("invalid_regex", serde_json::json!(kind)));
+        }
+    }
     printer.page(&found.page, page.max_bytes, &extra, &empty, |hits| {
         let mut lines = output::code_lines(hits);
-        if tried_alternatives && !hits.is_empty() {
-            lines.insert(
-                0,
-                "-- no literal match; these are matches of the parts between `|`, as alternatives"
-                    .to_owned(),
-            );
+        if let Some(fallback) = fallback
+            && !hits.is_empty()
+        {
+            lines.insert(0, fallback_note(fallback));
         }
         lines
     })
+}
+
+fn fallback_note(fallback: &Fallback) -> String {
+    match &fallback.invalid_regex {
+        None => "-- no literal match; these are matches of the parts between `|`, as alternatives"
+            .to_owned(),
+        Some(kind) if fallback.parts.len() > 1 => format!(
+            "-- invalid regex ({kind}); these are matches of the parts between `|` as literal text"
+        ),
+        Some(kind) => {
+            format!("-- invalid regex ({kind}); these are matches of the pattern as literal text")
+        }
+    }
 }
 
 /// The text for no matches. `a\|b` is grep's alternation; in Rust regex `\|` is a literal `|`.
@@ -626,7 +676,7 @@ fn refs(lantern: &Lantern, cwd: &Path, printer: &Printer, args: RefsArgs) -> Res
         let extra = [("resolution", serde_json::json!("name"))];
         let note = incomplete_note(found.incomplete);
         let empty = format!(
-            "no results; refs records calls, types, imports, and implementations by exact, case-sensitive name. For a field, a key, or text, try: lantern code \"{}\"{note}",
+            "no results; refs records calls, types, imports, implementations, and (in JS/TS, Dart, and Java) value uses, by exact, case-sensitive name. For a field, a key, or text, try: lantern code -w \"{}\"{note}",
             query.name
         );
         printer.page(&found, page.max_bytes, &extra, &empty, output::ref_lines)
@@ -664,7 +714,7 @@ fn graph(lantern: &Lantern, cwd: &Path, printer: &Printer, args: GraphArgs) -> R
         let graph = lantern.graph(cwd, &query, freshness)?;
         let note = incomplete_note(graph.incomplete);
         let empty = format!(
-            "no results; no definition named {}. To find it as text, try: lantern code \"{}\"{note}",
+            "no results; no definition named {}. To find it as text, try: lantern code -w \"{}\"{note}",
             query.name, query.name
         );
         printer.graph(&graph, max_bytes, &empty)

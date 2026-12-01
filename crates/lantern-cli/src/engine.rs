@@ -228,7 +228,14 @@ impl Lantern {
 
     /// Resolves the root at `cwd`, refreshes it unless `freshness` is stale, and opens it.
     fn open_root(&self, cwd: &Path, freshness: Freshness) -> Result<(Opened, Resolved)> {
-        let resolved = workspace::resolve(cwd, &self.home)?;
+        self.open_resolved(workspace::resolve(cwd, &self.home)?, freshness)
+    }
+
+    fn open_resolved(
+        &self,
+        resolved: Resolved,
+        freshness: Freshness,
+    ) -> Result<(Opened, Resolved)> {
         // Agents send their first queries in parallel, all with `--stale-ok`; without an index
         // yet, each would fail.
         let freshness = match freshness {
@@ -348,7 +355,16 @@ impl Lantern {
         freshness: Freshness,
         page: &PageRequest,
     ) -> Result<Outline> {
-        let (opened, resolved) = self.open_root(cwd, freshness)?;
+        let resolved = workspace::resolve(cwd, &self.home)?;
+        let max_file_size = self.settings.max_file_size;
+        if let Some(path) = self.unindexed_file(cwd, file, &resolved)? {
+            let shown = match paths::relative(&resolved.target.root, &path) {
+                Some(relative) => paths::from_dir(&resolved.scope, &relative),
+                None => file.replace('\\', "/"),
+            };
+            return query::outline::from_disk(&path, &shown, max_file_size, page);
+        }
+        let (opened, resolved) = self.open_resolved(resolved, freshness)?;
         let mut outline = if Path::new(file).is_absolute() {
             let absolute =
                 paths::canonical(Path::new(file)).map_err(|error| match error.kind() {
@@ -357,12 +373,43 @@ impl Lantern {
                 })?;
             let relative = paths::relative(&resolved.target.root, &absolute)
                 .ok_or_else(|| Error::usage(format!("{file} is outside the workspace")))?;
-            query::outline::run(&opened, "", &relative, page)?
+            query::outline::run(&opened, "", &relative, max_file_size, page)?
         } else {
-            query::outline::run(&opened, &resolved.scope, file, page)?
+            query::outline::run(&opened, &resolved.scope, file, max_file_size, page)?
         };
         rebase(&resolved.scope, std::iter::once(&mut outline.path));
         Ok(outline)
+    }
+
+    /// A file on the disk that no index here holds: outside the root, or under a root that a
+    /// query does not index. Under such a root, any other path is an error, not a refused index.
+    fn unindexed_file(
+        &self,
+        cwd: &Path,
+        file: &str,
+        resolved: &Resolved,
+    ) -> Result<Option<PathBuf>> {
+        let path = paths::canonical(&cwd.join(file))
+            .ok()
+            .filter(|path| path.is_file());
+        let indexable = self.query_may_index(&resolved.target)?;
+        match path {
+            Some(path) if !indexable => Ok(Some(path)),
+            Some(path) if paths::relative(&resolved.target.root, &path).is_none() => Ok(Some(path)),
+            None if !indexable && cwd.join(file).is_dir() => Err(Error::usage(format!(
+                "{file} is a folder; outline takes one file"
+            ))),
+            None if !indexable => Err(Error::failure(format!("{file} does not exist"))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Mirrors `refuse_first_index` for a query.
+    fn query_may_index(&self, target: &Target) -> Result<bool> {
+        if was_indexed(&self.home.shard_path(&target.root_key))? {
+            return Ok(true);
+        }
+        Ok(target.source != SourceKind::Folder && !workspace::is_broad_root(&target.root))
     }
 }
 

@@ -31,6 +31,7 @@ pub struct CodeQuery {
     pub pattern: String,
     pub regex: bool,
     pub case_sensitive: bool,
+    pub word: bool,
     pub path: Vec<String>,
     pub language: Option<String>,
     pub per_file: usize,
@@ -129,18 +130,10 @@ pub(crate) fn run(opened: &Opened, query: &CodeQuery, request: &PageRequest) -> 
         languages: languages.as_deref(),
         needed,
     };
-    let mut hits = search.hits(&query.pattern, query.regex)?;
-    let mut alternatives = Vec::new();
-    if hits.is_empty()
-        && let Some(parts) = literal_alternatives(query)
-    {
-        let source: Vec<String> = parts.iter().map(|part| regex::escape(part)).collect();
-        hits = search.hits(&source.join("|"), true)?;
-        alternatives = parts;
-    }
+    let (hits, fallback) = search_with_fallback(&search, query)?;
     Ok(CodeFound {
         page: opened.page(&description, request, &filter, hits)?,
-        alternatives,
+        fallback,
     })
 }
 
@@ -148,9 +141,71 @@ pub(crate) fn run(opened: &Opened, query: &CodeQuery, request: &PageRequest) -> 
 #[derive(Debug)]
 pub struct CodeFound {
     pub page: Page<CodeHit>,
-    /// The parts of a literal `a|b` pattern that were searched as alternatives, because the
-    /// whole text matched nothing.
-    pub alternatives: Vec<String>,
+    pub fallback: Option<Fallback>,
+}
+
+/// What was searched instead of the pattern as given.
+#[derive(Debug)]
+pub struct Fallback {
+    /// Searched as literal alternatives.
+    pub parts: Vec<String>,
+    /// The syntax error of a `--regex` pattern, such as `unclosed group`. `None` when a literal
+    /// `a|b` matched nothing as a whole.
+    pub invalid_regex: Option<String>,
+}
+
+fn search_with_fallback(
+    search: &Search<'_>,
+    query: &CodeQuery,
+) -> Result<(Vec<CodeHit>, Option<Fallback>)> {
+    if query.regex
+        && let Some(invalid_regex) = regex_syntax_error(&query.pattern)
+    {
+        let parts = regex_as_literal_parts(&query.pattern);
+        let hits = search.any_literal(&parts)?;
+        if !hits.is_empty() {
+            let fallback = Fallback {
+                parts,
+                invalid_regex: Some(invalid_regex),
+            };
+            return Ok((hits, Some(fallback)));
+        }
+        // Nothing matched as text either, so the search below returns the regex error.
+    }
+    let hits = search.hits(&query.pattern, query.regex)?;
+    if hits.is_empty()
+        && let Some(parts) = literal_alternatives(query)
+    {
+        let hits = search.any_literal(&parts)?;
+        let fallback = Fallback {
+            parts,
+            invalid_regex: None,
+        };
+        return Ok((hits, Some(fallback)));
+    }
+    Ok((hits, None))
+}
+
+/// The kind of a syntax error, not of a compile error such as a regex that is too big.
+fn regex_syntax_error(pattern: &str) -> Option<String> {
+    let error = regex_syntax::Parser::new().parse(pattern).err()?;
+    Some(match &error {
+        regex_syntax::Error::Parse(error) => error.kind().to_string(),
+        regex_syntax::Error::Translate(error) => error.kind().to_string(),
+        other => other.to_string(),
+    })
+}
+
+/// A `--regex` pattern that does not parse is most often names and calls, as in
+/// `load(|save(`, sometimes with grep's `\|`; an escaped punctuation character stands for itself.
+fn regex_as_literal_parts(pattern: &str) -> Vec<String> {
+    let separator = Regex::new(r"\\?\|").expect("valid regex");
+    let escaped = Regex::new(r"\\([^\w\s])").expect("valid regex");
+    separator
+        .split(pattern)
+        .map(|part| escaped.replace_all(part, "$1").into_owned())
+        .filter(|part| !part.is_empty())
+        .collect()
 }
 
 /// Agents write `a|b` without `--regex` about one call in five, expecting alternation. Grep's
@@ -176,6 +231,14 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    fn any_literal(&self, parts: &[String]) -> Result<Vec<CodeHit>> {
+        if parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let source: Vec<String> = parts.iter().map(|part| regex::escape(part)).collect();
+        self.hits(&source.join("|"), true)
+    }
+
     /// The sorted hits up to the end of the page, with the page's definitions named.
     fn hits(&self, pattern: &str, regex: bool) -> Result<Vec<CodeHit>> {
         let (opened, query, request) = (self.opened, self.query, self.request);
@@ -187,17 +250,25 @@ impl Search<'_> {
         } else {
             regex::escape(pattern)
         };
-        let matcher = RegexBuilder::new(&source)
-            .case_insensitive(!query.case_sensitive)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .map_err(|error| {
-                Error::usage(format!(
-                    "invalid regex: {error}{}",
-                    regex_error_hint(&source)
-                ))
-            })?;
+        let build = |source: &str| {
+            RegexBuilder::new(source)
+                .case_insensitive(!query.case_sensitive)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+        };
+        // Checked unwrapped first, so an error shows the pattern as the caller wrote it.
+        let mut matcher = build(&source).map_err(|error| {
+            Error::usage(format!(
+                "invalid regex: {error}{}",
+                regex_error_hint(&source)
+            ))
+        })?;
+        if query.word {
+            // Half boundaries, as in `rg -w`: no word character right before or after the match.
+            matcher = build(&format!(r"\b{{start-half}}(?:{source})\b{{end-half}}"))
+                .map_err(|error| Error::usage(format!("invalid regex: {error}")))?;
+        }
         let need = need_of(pattern, regex);
         let scored = match query.sort {
             CodeSort::Relevance => need.literals(),

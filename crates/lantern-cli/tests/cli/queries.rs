@@ -216,7 +216,7 @@ fn code_search_follows_edits_and_removals() {
 fn invalid_patterns_and_escaping_paths_are_usage_errors() {
     let f = corpus();
     f.ok(&["index"]);
-    assert_eq!(f.lantern(&["code", "(", "--regex"]).code, 2);
+    assert_eq!(f.lantern(&["code", "zzqq(", "--regex"]).code, 2);
     assert_eq!(
         f.lantern(&["code", "x", "--path", "../elsewhere/**"]).code,
         2
@@ -555,6 +555,27 @@ fn an_empty_result_tells_when_no_indexed_file_matches_the_path() {
 }
 
 #[test]
+fn outline_parses_a_file_that_no_index_holds_and_writes_no_index() {
+    let f = Fixture::new();
+    f.write("m.py", "def a():\n    pass\n");
+    assert_eq!(
+        names(&f.lantern(&["outline", "m.py"]).json),
+        strings(&["a"])
+    );
+    let roots = f.home.join("roots");
+    assert!(
+        std::fs::read_dir(&roots).map_or(true, |mut entries| entries.next().is_none()),
+        "outline wrote an index"
+    );
+    f.write(".lanternignore", "skip.py\n");
+    f.write("skip.py", "def skipped():\n    pass\n");
+    f.ok(&["index"]);
+    let ignored = f.ok(&["outline", "skip.py"]);
+    assert_eq!(names(&ignored), strings(&["skipped"]));
+    assert_eq!(ignored["path"], "skip.py");
+}
+
+#[test]
 fn outline_accepts_an_absolute_path() {
     let f = graph_fixture();
     let absolute = f.path("a.ts");
@@ -767,16 +788,20 @@ fn empty_name_queries_point_to_code_search() {
         "const row = { technician_id: 1 };
 ",
     );
-    for command in ["symbols", "refs", "graph"] {
+    for (command, search) in [
+        ("symbols", "lantern code \"technician_id\""),
+        ("refs", "lantern code -w \"technician_id\""),
+        ("graph", "lantern code -w \"technician_id\""),
+    ] {
         let text = f.text(&[command, "technician_id"]);
         assert!(
-            text.starts_with("no results;") && text.contains("lantern code \"technician_id\""),
+            text.starts_with("no results;") && text.contains(search),
             "{command}: {text}"
         );
         let hint = &f.ok(&[command, "technician_id"])["hint"];
         assert!(
             hint.as_str()
-                .is_some_and(|hint| hint.contains("lantern code \"technician_id\"")),
+                .is_some_and(|hint| hint.contains(search)),
             "{command}: {hint}"
         );
     }
@@ -815,6 +840,14 @@ Needle
 ";
     assert_eq!(f.text(&["code", "-e", "--flag"]), flag_line);
     assert_eq!(f.text(&["code", "-e", "--json"]), flag_line);
+    let dashed = f.lantern(&["code", "--flag", "--stale-ok"]);
+    assert_eq!(dashed.code, 2);
+    assert!(
+        dashed.stderr.contains("lantern code -e '--flag'")
+            && !dashed.stderr.contains("'-- --flag'"),
+        "{}",
+        dashed.stderr
+    );
     assert_eq!(
         f.text(&["code", "-i", "needle"]),
         f.text(&["code", "needle"])
@@ -918,13 +951,86 @@ fn grep_alternation_and_a_literal_paren_in_a_regex_explain_themselves() {
         literal.contains("add --regex") && literal.contains("`a|b`"),
         "{literal}"
     );
-    let unclosed = f.lantern(&["code", r"getStats\|load(", "--regex"]);
+    // The literal parts match nothing either, so the regex error stands.
+    let unclosed = f.lantern(&["code", r"getStatz\|loadz(", "--regex"]);
     assert_eq!(unclosed.code, 2);
     let error: Value = serde_json::from_str(&unclosed.stderr).expect("error document");
     let message = error["error"]["message"].as_str().unwrap_or_default();
     assert!(
         message.contains(r"write `\(`") && message.contains("`a|b`"),
         "{message}"
+    );
+}
+
+#[test]
+fn a_regex_that_does_not_parse_searches_its_parts_as_literal_text() {
+    let f = Fixture::new();
+    f.write("a.ts", "getStats(1);\nGetStats(2);\n");
+    f.write("b.ts", "loadUser(id);\n");
+    let found = f.ok(&[
+        "code",
+        r"getStats(|loadUser\(",
+        "--regex",
+        "--case-sensitive",
+    ]);
+    assert_eq!(crate::common::paths(&found), strings(&["a.ts", "b.ts"]));
+    assert_eq!(found["results"][0]["match_count"], 1);
+    assert_eq!(
+        found["alternatives"],
+        serde_json::json!(["getStats(", "loadUser("])
+    );
+    assert_eq!(found["invalid_regex"], "unclosed group");
+    let listed = f.text(&["code", "getStats(", "--regex", "-l"]);
+    assert!(
+        listed.starts_with("-- invalid regex (unclosed group); these are matches of the pattern"),
+        "{listed}"
+    );
+    let no_word = f.lantern(&["code", "Stats(", "--regex", "-w"]);
+    assert_eq!(no_word.code, 2, "{}", no_word.stderr);
+}
+
+#[test]
+fn word_matches_only_whole_words_also_around_punctuation() {
+    let f = Fixture::new();
+    f.write(
+        "a.ts",
+        "const KEY = 1;\nconst KEY_LONG = 2;\nuse(KEY);\nload(x);\nreload(y);\n",
+    );
+    let found = f.ok(&["code", "KEY", "-w", "--case-sensitive"]);
+    let lines: Vec<u64> = found["results"][0]["matches"]
+        .as_array()
+        .expect("matches")
+        .iter()
+        .filter_map(|found| found["line"].as_u64())
+        .collect();
+    assert_eq!(lines, [1, 3]);
+    assert_eq!(
+        f.ok(&["code", "load", "--word"])["results"][0]["match_count"],
+        1
+    );
+}
+
+#[test]
+fn repeated_flags_keep_the_last_value_and_case_sensitive_takes_a_value() {
+    let f = Fixture::new();
+    f.write(
+        "a.ts",
+        "export function long() {\n  one();\n  two();\n}\nNeedle\n",
+    );
+    let body = f.ok(&["symbols", "long", "--body", "--body", "2"]);
+    assert_eq!(
+        body["results"][0]["body"]["text"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        f.ok(&["code", "needle", "--case-sensitive=false"])["results"][0]["path"],
+        "a.ts"
+    );
+    let exact = f.ok(&["code", "needle", "--case-sensitive=true"]);
+    assert!(exact["results"].as_array().is_some_and(Vec::is_empty));
+    assert_eq!(
+        f.ok(&["code", "Needle", "--case-sensitive"])["results"][0]["path"],
+        "a.ts"
     );
 }
 
