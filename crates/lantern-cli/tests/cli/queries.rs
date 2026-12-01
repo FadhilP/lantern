@@ -800,8 +800,7 @@ fn empty_name_queries_point_to_code_search() {
         );
         let hint = &f.ok(&[command, "technician_id"])["hint"];
         assert!(
-            hint.as_str()
-                .is_some_and(|hint| hint.contains(search)),
+            hint.as_str().is_some_and(|hint| hint.contains(search)),
             "{command}: {hint}"
         );
     }
