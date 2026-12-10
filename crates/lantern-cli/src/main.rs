@@ -16,6 +16,7 @@ mod refresh;
 mod rules;
 mod source;
 mod store;
+mod trace;
 mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -274,6 +275,7 @@ impl PageArgs {
 }
 
 fn main() -> ExitCode {
+    let _total = trace::span("total");
     let json_requested = std::env::args_os().any(|arg| arg == "--json");
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -299,10 +301,12 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli, printer: &Printer) -> Result<(), Error> {
     let cwd = start_dir(cli.cwd)?;
-    let lantern = Lantern::open(&Options {
-        home: cli.home,
-        timeout: (cli.timeout > 0).then(|| Duration::from_millis(cli.timeout)),
-        max_file_size: cli.max_file_size,
+    let lantern = trace::time("home", || {
+        Lantern::open(&Options {
+            home: cli.home,
+            timeout: (cli.timeout > 0).then(|| Duration::from_millis(cli.timeout)),
+            max_file_size: cli.max_file_size,
+        })
     })?;
     match cli.command {
         Command::Index {

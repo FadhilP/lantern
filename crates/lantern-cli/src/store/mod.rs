@@ -13,7 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::error::{Error, Result};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Opens a database with the shared pragmas and runs `schema` when `user_version` is 0.
 fn open(path: &Path, schema: &str) -> Result<Connection> {
@@ -21,17 +21,53 @@ fn open(path: &Path, schema: &str) -> Result<Connection> {
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = connect(path, flags)?;
-    if (1..SCHEMA_VERSION).contains(&user_version(&conn)?) {
+    let mut version = user_version(&conn)?;
+    if (1..SCHEMA_VERSION).contains(&version) {
         // An index from an older Lantern is a cache; build it again.
         drop(conn);
         remove_database(path)?;
         conn = connect(path, flags)?;
+        version = 0;
     }
-    enable_wal(&conn)?;
+    if version == 0 {
+        conn.execute_batch("PRAGMA page_size = 8192;")?;
+        enable_wal(&conn)?;
+    } else if version == SCHEMA_VERSION {
+        let mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            enable_wal(&conn)?;
+        }
+    } else {
+        return Err(Error::failure(format!(
+            "{}: unsupported schema version {version}; upgrade lantern",
+            path.display()
+        )));
+    }
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
-    if user_version(&conn)? == 0 {
+    if version == 0 {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Another process may have created the schema while this one waited for the lock.
+        if user_version(&tx)? == 0 {
+            tx.execute_batch(schema)?;
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+        }
+        tx.commit()?;
+        check_version(path, &conn)?;
+    }
+    Ok(conn)
+}
+
+/// Opens a new staging database with no WAL and no sync; a failure deletes this file.
+fn open_staging(path: &Path, schema: &str) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = connect(path, flags)?;
+    conn.execute_batch(
+        "PRAGMA page_size = 8192; PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF;",
+    )?;
+    if user_version(&conn)? == 0 {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if user_version(&tx)? == 0 {
             tx.execute_batch(schema)?;
             tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
@@ -47,10 +83,17 @@ fn open(path: &Path, schema: &str) -> Result<Connection> {
 fn open_read_only(path: &Path) -> Result<Option<Connection>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = connect(path, flags)?;
-    if user_version(&conn)? < SCHEMA_VERSION {
+    let version = user_version(&conn)?;
+    if version < SCHEMA_VERSION {
         return Ok(None);
     }
-    check_version(path, &conn)?;
+    if version != SCHEMA_VERSION {
+        return Err(Error::failure(format!(
+            "{}: unsupported schema version {version}; upgrade lantern",
+            path.display()
+        )));
+    }
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     Ok(Some(conn))
 }
 
@@ -149,9 +192,19 @@ fn put_varint(bytes: &mut Vec<u8>, mut value: u64) {
     bytes.push(value as u8);
 }
 
+#[inline]
 fn take_varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    for shift in (0..64).step_by(7) {
+    let first = *bytes.get(*at)?;
+    *at += 1;
+    if first < 0x80 {
+        return Some(u64::from(first));
+    }
+    take_varint_multi(bytes, at, u64::from(first & 0x7F))
+}
+
+#[cold]
+fn take_varint_multi(bytes: &[u8], at: &mut usize, mut value: u64) -> Option<u64> {
+    for shift in (7..64).step_by(7) {
         let byte = *bytes.get(*at)?;
         *at += 1;
         value |= u64::from(byte & 0x7F) << shift;

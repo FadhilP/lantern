@@ -1,11 +1,10 @@
 //! The refresh pipeline of one root: inventory, diff, parallel prepare, one writer, one commit.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 use rusqlite::{Connection, TransactionBehavior};
@@ -21,6 +20,7 @@ use crate::store::refs;
 use crate::store::remove_database;
 use crate::store::shard::{self, BlobIds, BlobKey, Extracted, FileRow, Meta, Names, NewBlob};
 use crate::store::trigram::{Pending, Trigrams};
+use crate::trace;
 
 /// Settings that decide eligibility and the refresh deadline.
 #[derive(Debug, Clone)]
@@ -65,11 +65,13 @@ impl std::ops::AddAssign for RefreshCounts {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Refreshed {
     pub counts: RefreshCounts,
     /// Removed content can still be in the write-ahead log, because a reader held it open.
     pub checkpoint_pending: bool,
+    /// Live shard connection kept open so the caller can query without reopening SQLite.
+    pub conn: Option<Connection>,
 }
 
 pub(crate) fn refresh(
@@ -78,22 +80,85 @@ pub(crate) fn refresh(
     settings: &Settings,
     mode: Mode,
 ) -> Result<Refreshed> {
-    let deadline = settings.timeout.map(|timeout| Instant::now() + timeout);
+    let raw_deadline = settings.timeout.map(|timeout| Instant::now() + timeout);
     let shard_path = home.shard_path(&target.root_key);
-    let warm = match shard::stored_meta(&shard_path) {
-        Err(error) if error.kind() == ErrorKind::Damaged => false,
-        meta => meta?.is_some_and(|meta| meta.indexed_at.is_some()),
+    let exists = shard_path.exists();
+    let _refresh = trace::span("refresh");
+    let lock_span = trace::span("lock");
+    // Try an immediate lock first so uncontended warm refreshes avoid opening SQLite twice.
+    let _lock = match home.lock(&target.root_key, Some(Duration::ZERO)) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == ErrorKind::Temporary => {
+            let warm = if exists && raw_deadline.is_some() {
+                match shard::stored_meta(&shard_path) {
+                    Err(error) if error.kind() == ErrorKind::Damaged => false,
+                    meta => meta?.is_some_and(|meta| meta.indexed_at.is_some()),
+                }
+            } else {
+                false
+            };
+            let lock_timeout = raw_deadline
+                .filter(|_| warm)
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            home.lock(&target.root_key, lock_timeout)?
+        }
+        Err(error) => return Err(error),
     };
-    let deadline = deadline.filter(|_| warm);
-    let lock_timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-    let _lock = home.lock(&target.root_key, lock_timeout)?;
+    drop(lock_span);
     // A killed rebuild leaves its staging copy of the indexed text behind.
     remove_database(&staging_path(&shard_path))?;
     // A cold index and a rebuild read the whole tree, so they have no deadline.
-    let deadline = deadline.filter(|_| mode == Mode::Incremental);
+    let deadline = raw_deadline.filter(|_| mode == Mode::Incremental);
     match mode {
-        Mode::Incremental => refresh_shard(home, target, settings, &shard_path, deadline, None),
-        Mode::Rebuild => rebuild(home, target, settings, &shard_path, deadline),
+        Mode::Incremental if !shard_path.exists() => {
+            cold_index(home, target, settings, &shard_path, None)
+        }
+        Mode::Incremental => refresh_shard(
+            home,
+            target,
+            settings,
+            &shard_path,
+            deadline,
+            WriteMode::Live,
+        ),
+        Mode::Rebuild => rebuild(home, target, settings, &shard_path, None),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum WriteMode {
+    Live,
+    ColdStaging,
+    RebuildStaging(i64),
+}
+
+/// Builds a brand-new shard in a staging file with no WAL/sync, switches its header to WAL,
+/// then moves it into place.
+fn cold_index(
+    home: &Home,
+    target: &Target,
+    settings: &Settings,
+    shard_path: &Path,
+    deadline: Option<Instant>,
+) -> Result<Refreshed> {
+    let staging = staging_path(shard_path);
+    let built = refresh_shard(
+        home,
+        target,
+        settings,
+        &staging,
+        deadline,
+        WriteMode::ColdStaging,
+    );
+    match built {
+        Ok(refreshed) => {
+            std::fs::rename(&staging, shard_path).map_err(|error| Error::io(shard_path, &error))?;
+            Ok(refreshed)
+        }
+        Err(error) => {
+            let _ = remove_database(&staging);
+            Err(error)
+        }
     }
 }
 
@@ -119,7 +184,7 @@ fn rebuild(
         settings,
         &staging,
         deadline,
-        Some(generation + 1),
+        WriteMode::RebuildStaging(generation + 1),
     )
     .and_then(|refreshed| {
         // The backup API replaces the live pages in one transaction; WAL readers keep their snapshot.
@@ -135,6 +200,7 @@ fn rebuild(
     let mut refreshed = staged?;
     removed?;
     refreshed.checkpoint_pending = !checkpoint(&live)?;
+    refreshed.conn = Some(live);
     Ok(refreshed)
 }
 
@@ -148,21 +214,38 @@ fn staging_path(shard_path: &Path) -> PathBuf {
     shard_path.with_extension("rebuild")
 }
 
+/// Every process reads the whole WAL when it opens the shard, so a larger WAL slows each query.
+const WAL_LIMIT: u64 = 16 << 20;
+
+fn wal_size(shard_path: &Path) -> u64 {
+    let mut name = shard_path.as_os_str().to_owned();
+    name.push("-wal");
+    std::fs::metadata(PathBuf::from(name)).map_or(0, |meta| meta.len())
+}
+
 fn refresh_shard(
     home: &Home,
     target: &Target,
     settings: &Settings,
     shard_path: &Path,
     deadline: Option<Instant>,
-    forced_generation: Option<i64>,
+    write_mode: WriteMode,
 ) -> Result<Refreshed> {
-    let mut conn = shard::open(shard_path)?;
-    if forced_generation.is_some() {
-        // A rebuild writes a staging file that nothing reads and a failure deletes, so it needs
-        // no WAL and no sync; the memory journal still allows a rollback.
-        conn.execute_batch("PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF")?;
-    }
+    let (staging, forced_generation, enable_wal_after) = match write_mode {
+        WriteMode::Live => (false, None, false),
+        WriteMode::ColdStaging => (true, None, true),
+        WriteMode::RebuildStaging(generation) => (true, Some(generation), false),
+    };
+    let open_span = trace::span("open");
+    let mut conn = if staging {
+        shard::open_staging(shard_path)?
+    } else {
+        shard::open(shard_path)?
+    };
     let meta = shard::meta(&conn)?;
+    drop(open_span);
+    let warm = meta.as_ref().is_some_and(|meta| meta.indexed_at.is_some());
+    let deadline = deadline.filter(|_| warm);
     let defaults_file = home.defaults_path();
     let scan = Scan {
         root: &target.root,
@@ -180,12 +263,17 @@ fn refresh_shard(
     let mut committed = job.attempt_until_stable(&mut conn)?;
     let was_pending = meta.as_ref().is_some_and(|meta| meta.checkpoint_pending);
     // A staging file has no WAL; its checkpoint would clear the flag the live shard needs.
-    let staging = forced_generation.is_some();
-    if !staging && (committed.secure || was_pending) {
-        committed.refreshed.checkpoint_pending = !checkpoint(&conn)?;
+    if !staging && (committed.secure || was_pending || wal_size(shard_path) > WAL_LIMIT) {
+        committed.refreshed.checkpoint_pending = !trace::time("checkpoint", || checkpoint(&conn))?;
     }
     if committed.results_changed {
-        conn.execute_batch("PRAGMA optimize")?;
+        trace::time("optimize", || conn.execute_batch("PRAGMA optimize"))?;
+    }
+    if enable_wal_after {
+        conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0))?;
+    }
+    if !staging {
+        committed.refreshed.conn = Some(conn);
     }
     Ok(committed.refreshed)
 }
@@ -204,6 +292,7 @@ impl Committed {
             refreshed: Refreshed {
                 counts: RefreshCounts::default(),
                 checkpoint_pending: false,
+                conn: None,
             },
             secure: false,
             results_changed: false,
@@ -265,7 +354,7 @@ impl Diff<'_> {
 }
 
 fn diff<'diff>(
-    inventory: &'diff BTreeMap<String, Entry>,
+    inventory: &'diff HashMap<String, Entry>,
     existing: &'diff HashMap<String, FileRow>,
     trusted: impl Fn(&str, &FileRow) -> bool,
 ) -> Diff<'diff> {
@@ -352,7 +441,21 @@ impl Job<'_> {
 
     fn attempt(&self, conn: &mut Connection) -> Result<Committed> {
         let scanned_at = limits::now_ms();
-        let inventory = self.scan.inventory(self.target.source)?;
+        let inventory_span = trace::span("inventory");
+        let (inventory, existing) = if self.meta.is_none() {
+            (self.scan.inventory(self.target.source)?, HashMap::new())
+        } else {
+            // Overlap disk inventory with reading the stored `files` table from SQLite.
+            thread::scope(|scope| -> Result<_> {
+                let inv = scope.spawn(|| self.scan.inventory(self.target.source));
+                let existing = shard::files(conn);
+                let inventory = inv
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                Ok((inventory, existing?))
+            })?
+        };
+        drop(inventory_span);
         let policy = self.policy(&inventory);
         let extractor = extract::extractor_version();
         let policy_changed = self
@@ -364,7 +467,6 @@ impl Job<'_> {
         } else {
             HashSet::new()
         };
-        let existing = shard::files(conn)?;
         let last_scan = self.meta.map(|meta| meta.scanned_at);
         let trusted = |path: &str, row: &FileRow| {
             readable(row)
@@ -390,13 +492,10 @@ impl Job<'_> {
 
         // Removed and re-policied content must not stay readable in the trigram index or the WAL.
         let secure = !diff.removed.is_empty() || (policy_changed && self.meta.is_some());
+        let reuse = build_reuse(&existing, &diff.candidates, trusted);
         let work = Work {
             existing: &existing,
-            reuse: existing
-                .iter()
-                .filter(|(path, row)| trusted(path, row))
-                .map(|(path, row)| (reuse_key(path, &row.stat), row.blob_id))
-                .collect(),
+            reuse,
             diff,
             retry,
             reextract,
@@ -405,8 +504,8 @@ impl Job<'_> {
         // A new shard has only rows that this attempt writes, so it skips their checks.
         conn.pragma_update(None, "foreign_keys", self.meta.is_some())?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut applied = self.apply(&tx, work)?;
-        let inventory = self.catch_up(&tx, inventory, &mut applied)?;
+        let mut applied = trace::time("apply", || self.apply(&tx, work))?;
+        let inventory = trace::time("catch up", || self.catch_up(&tx, inventory, &mut applied))?;
         let Applied {
             counts,
             results_changed,
@@ -449,11 +548,12 @@ impl Job<'_> {
                     || self.meta.is_some_and(|meta| meta.checkpoint_pending),
             },
         )?;
-        tx.commit()?;
+        trace::time("commit", || tx.commit())?;
         Ok(Committed {
             refreshed: Refreshed {
                 counts,
                 checkpoint_pending: false,
+                conn: None,
             },
             secure,
             results_changed,
@@ -525,9 +625,9 @@ impl Job<'_> {
             reextract,
             secure,
         } = work;
-        let stored_keys = shard::blob_keys(tx)?;
+        let small_batch = diff.candidates.len() <= SMALL_CANDIDATE_BATCH;
         let mut inserted: HashMap<BlobKey, i64> = HashMap::new();
-        let mut names = Names::default();
+        let mut names = Names::load(tx)?;
         let mut ids = BlobIds::load(tx)?;
         let mut trigrams = Pending::new(tx)?;
         let mut ref_names = refs::Pending::default();
@@ -537,72 +637,178 @@ impl Job<'_> {
             || !diff.removed.is_empty()
             || !diff.flag_updates.is_empty();
         if reextract {
-            reextract_all(tx, &mut names, &mut ref_names, &mut counts)?;
+            reextract_all(tx, &mut ids, &mut names, &mut ref_names, &mut counts)?;
         } else {
-            reextract_blobs(tx, &mut names, &mut ref_names, &mut counts, &retry)?;
+            reextract_blobs(tx, &mut ids, &mut names, &mut ref_names, &mut counts, &retry)?;
         }
 
         let mut rows: Vec<(&String, FileRow)> = Vec::with_capacity(diff.candidates.len());
         let mut touched: Vec<i64> = Vec::new();
-        let prepare =
-            |(path, entry): &(&String, &Entry)| self.prepare(path, entry, &reuse, &stored_keys);
-        prepare_all(&diff.candidates, prepare, |index, prepared| {
-            let (path, entry) = diff.candidates[index];
-            let mut flags = entry.flags.0;
-            let blob_id = match prepared {
-                Prepared::Known { blob_id, reused } => {
-                    counts.reused += u64::from(reused);
-                    blob_id
+        let mut record_prepared =
+            |index: usize, prepared: Prepared, inserted: &mut HashMap<BlobKey, i64>| -> Result<()> {
+                let (path, entry) = diff.candidates[index];
+                let mut flags = entry.flags.0;
+                let blob_id = match prepared {
+                    Prepared::Known { blob_id, reused } => {
+                        counts.reused += u64::from(reused);
+                        blob_id
+                    }
+                    Prepared::New(blob) => {
+                        counts.parse_timeouts += u64::from(blob.extraction.timed_out);
+                        if let Some(&id) = inserted.get(&blob.key) {
+                            Some(id)
+                        } else {
+                            let id = shard::insert_blob(
+                                tx,
+                                &mut ids,
+                                &mut names,
+                                &mut trigrams,
+                                &mut ref_names,
+                                &blob,
+                            )?;
+                            inserted.insert(blob.key, id);
+                            Some(id)
+                        }
+                    }
+                    Prepared::Unreadable => {
+                        flags |= FileFlags::UNREADABLE;
+                        None
+                    }
+                };
+                let old = existing.get(path);
+                if old.is_none_or(|old| old.blob_id != blob_id || old.flags != flags) {
+                    counts.changed += 1;
+                    results_changed = true;
                 }
-                Prepared::New(blob) => {
-                    counts.parse_timeouts += u64::from(blob.extraction.timed_out);
-                    if let Some(&id) = inserted.get(&blob.key) {
-                        Some(id)
-                    } else {
-                        let id = shard::insert_blob(
-                            tx,
-                            &mut ids,
-                            &mut names,
-                            &mut trigrams,
-                            &mut ref_names,
-                            &blob,
-                        )?;
-                        inserted.insert(blob.key, id);
-                        Some(id)
+                if let Some(old_blob) = old
+                    .and_then(|old| old.blob_id)
+                    .filter(|&old| Some(old) != blob_id)
+                {
+                    touched.push(old_blob);
+                }
+                rows.push((
+                    path,
+                    FileRow {
+                        blob_id,
+                        flags,
+                        stat: entry.stat,
+                    },
+                ));
+                Ok(())
+            };
+
+        let prepare_span = trace::span("prepare blobs");
+        if small_batch {
+            for (index, (path, entry)) in diff.candidates.iter().enumerate() {
+                let prepared = self.prepare_inline(tx, path, entry, &reuse, &inserted)?;
+                record_prepared(index, prepared, &mut inserted)?;
+            }
+        } else if self.meta.is_some() && diff.candidates.len() <= INDEXED_LOOKUP_MAX {
+            // Chunked 2-phase warm refresh: read+hash in parallel, look up existing keys via
+            // `blobs_key` index without scanning all blobs, then parse/compress only unique new blobs.
+            for (chunk_idx, chunk) in diff.candidates.chunks(CHANNEL_CAPACITY).enumerate() {
+                let base = chunk_idx * CHANNEL_CAPACITY;
+                let scanned: Vec<Scanned> = chunk
+                    .par_iter()
+                    .map(|&(path, entry)| self.scan_candidate(path, entry, &reuse))
+                    .collect::<Result<_>>()?;
+                let mut resolved: Vec<Option<Prepared>> = Vec::with_capacity(chunk.len());
+                let mut unique_new: Vec<(BlobKey, Option<Language>, Vec<u8>)> = Vec::new();
+                let mut pending_keys: HashMap<BlobKey, usize> = HashMap::new();
+                let mut to_new: Vec<Option<usize>> = Vec::with_capacity(chunk.len());
+                for item in scanned {
+                    match item {
+                        Scanned::Known { blob_id, reused } => {
+                            resolved.push(Some(Prepared::Known { blob_id, reused }));
+                            to_new.push(None);
+                        }
+                        Scanned::Unreadable => {
+                            resolved.push(Some(Prepared::Unreadable));
+                            to_new.push(None);
+                        }
+                        Scanned::Text {
+                            language,
+                            bytes,
+                            key,
+                        } => {
+                            if let Some(&blob_id) = inserted.get(&key) {
+                                resolved.push(Some(Prepared::Known {
+                                    blob_id: Some(blob_id),
+                                    reused: true,
+                                }));
+                                to_new.push(None);
+                            } else if let Some(blob_id) = shard::blob_id_by_key(tx, &key)? {
+                                inserted.insert(key, blob_id);
+                                resolved.push(Some(Prepared::Known {
+                                    blob_id: Some(blob_id),
+                                    reused: true,
+                                }));
+                                to_new.push(None);
+                            } else if let Some(&slot) = pending_keys.get(&key) {
+                                resolved.push(None);
+                                to_new.push(Some(slot));
+                            } else {
+                                let slot = unique_new.len();
+                                pending_keys.insert(key, slot);
+                                unique_new.push((key, language, bytes));
+                                resolved.push(None);
+                                to_new.push(Some(slot));
+                            }
+                        }
                     }
                 }
-                Prepared::Unreadable => {
-                    flags |= FileFlags::UNREADABLE;
-                    None
+                let built: Vec<NewBlob> = unique_new
+                    .par_iter()
+                    .map(|(key, language, bytes)| {
+                        let text = String::from_utf8_lossy(bytes);
+                        new_blob(*language, bytes, &text, *key)
+                    })
+                    .collect::<Result<_>>()?;
+                let mut built_slots: Vec<Option<NewBlob>> = built.into_iter().map(Some).collect();
+                for (offset, (res, slot)) in resolved.into_iter().zip(to_new).enumerate() {
+                    let prepared = match (res, slot) {
+                        (Some(prepared), _) => prepared,
+                        (None, Some(slot)) => {
+                            if let Some(blob) = built_slots[slot].take() {
+                                Prepared::New(Box::new(blob))
+                            } else {
+                                let key = unique_new[slot].0;
+                                Prepared::Known {
+                                    blob_id: inserted.get(&key).copied(),
+                                    reused: false,
+                                }
+                            }
+                        }
+                        (None, None) => unreachable!("every unresolved item has a new-blob slot"),
+                    };
+                    record_prepared(base + offset, prepared, &mut inserted)?;
                 }
+            }
+        } else {
+            let stored_keys = if self.meta.is_some() {
+                shard::blob_keys(tx)?
+            } else {
+                HashMap::new()
             };
-            let old = existing.get(path);
-            if old.is_none_or(|old| old.blob_id != blob_id || old.flags != flags) {
-                counts.changed += 1;
-                results_changed = true;
-            }
-            if let Some(old_blob) = old
-                .and_then(|old| old.blob_id)
-                .filter(|&old| Some(old) != blob_id)
-            {
-                touched.push(old_blob);
-            }
-            rows.push((
-                path,
-                FileRow {
-                    blob_id,
-                    flags,
-                    stat: entry.stat,
-                },
-            ));
-            Ok(())
-        })?;
-        shard::create_indexes(tx)?;
-
+            let prepare = |(path, entry): &(&String, &Entry)| {
+                self.prepare(path, entry, &reuse, &stored_keys)
+            };
+            prepare_all(&diff.candidates, prepare, |index, prepared| {
+                record_prepared(index, prepared, &mut inserted)
+            })?;
+        }
+        drop(prepare_span);
         thread::scope(|scope| {
-            // Every read is done, so the scan that checks them runs beside the writes.
+            // Every read is done, so the scan that checks them runs beside the writes and index builds.
             let rescan =
                 results_changed.then(|| scope.spawn(|| self.scan.inventory(self.target.source)));
+            let cold = self.meta.is_none();
+            let already_indexed = self.meta.is_some_and(|meta| meta.indexed_at.is_some());
+            if !cold && !already_indexed {
+                shard::create_indexes(tx)?;
+                names.finish_fts(tx)?;
+            }
+            let files_span = trace::span("write files");
             for (path, row) in rows.iter().chain(&diff.flag_updates) {
                 shard::upsert_file(tx, path, row)?;
             }
@@ -611,9 +817,16 @@ impl Job<'_> {
                 touched.extend(row.blob_id);
                 counts.removed += 1;
             }
-            let orphans = shard::delete_orphans(tx, &mut trigrams, &mut ref_names, touched)?;
-            trigrams.finish(tx)?;
-            ref_names.finish(tx)?;
+            drop(files_span);
+            let orphans = trace::time("delete orphans", || {
+                shard::delete_orphans(tx, &mut trigrams, &mut ref_names, touched)
+            })?;
+            if cold {
+                shard::create_indexes(tx)?;
+                names.finish_fts(tx)?;
+            }
+            trace::time("trigram flush", || trigrams.finish(tx))?;
+            trace::time("refs flush", || ref_names.finish(tx))?;
             if secure && orphans > 0 {
                 shard::delete_unused_names(tx)?;
             }
@@ -643,6 +856,86 @@ impl Job<'_> {
         hasher.finalize().to_hex().to_string()
     }
 
+    fn scan_candidate(
+        &self,
+        path: &str,
+        entry: &Entry,
+        reuse: &HashMap<ReuseKey, Option<i64>>,
+    ) -> Result<Scanned> {
+        self.scan.check_deadline()?;
+        if let Some(&blob_id) = reuse.get(&reuse_key(path, &entry.stat)) {
+            return Ok(Scanned::Known {
+                blob_id,
+                reused: true,
+            });
+        }
+        let full_path = self.target.root.join(path);
+        let bytes = match fsmeta::read_stable_fresh(&full_path, self.settings.max_file_size)? {
+            Content::Text(bytes) => bytes,
+            Content::Unreadable => return Ok(Scanned::Unreadable),
+            Content::Binary | Content::TooLarge => {
+                return Ok(Scanned::Known {
+                    blob_id: None,
+                    reused: false,
+                });
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let language = Language::detect(path, &text);
+        let key = blob_key(language, &bytes);
+        Ok(Scanned::Text {
+            language,
+            bytes,
+            key,
+        })
+    }
+
+    fn prepare_inline(
+        &self,
+        tx: &Connection,
+        path: &str,
+        entry: &Entry,
+        reuse: &HashMap<ReuseKey, Option<i64>>,
+        inserted: &HashMap<BlobKey, i64>,
+    ) -> Result<Prepared> {
+        self.scan.check_deadline()?;
+        if let Some(&blob_id) = reuse.get(&reuse_key(path, &entry.stat)) {
+            return Ok(Prepared::Known {
+                blob_id,
+                reused: true,
+            });
+        }
+        let full_path = self.target.root.join(path);
+        let bytes = match fsmeta::read_stable_fresh(&full_path, self.settings.max_file_size)? {
+            Content::Text(bytes) => bytes,
+            Content::Unreadable => return Ok(Prepared::Unreadable),
+            Content::Binary | Content::TooLarge => {
+                return Ok(Prepared::Known {
+                    blob_id: None,
+                    reused: false,
+                });
+            }
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let language = Language::detect(path, &text);
+        let key = blob_key(language, &bytes);
+        if let Some(&blob_id) = inserted.get(&key) {
+            return Ok(Prepared::Known {
+                blob_id: Some(blob_id),
+                reused: true,
+            });
+        }
+        if let Some(blob_id) = shard::blob_id_by_key(tx, &key)? {
+            return Ok(Prepared::Known {
+                blob_id: Some(blob_id),
+                reused: true,
+            });
+        }
+        Ok(Prepared::New(Box::new(new_blob(
+            language, &bytes, &text, key,
+        )?)))
+    }
+
     fn prepare(
         &self,
         path: &str,
@@ -658,20 +951,7 @@ impl Job<'_> {
             });
         }
         let full_path = self.target.root.join(path);
-        // A directory listing can lag behind a file, so the read is checked against the file.
-        let current = match fsmeta::lstat(&full_path) {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(Error::temporary(format!(
-                    "{path} vanished during the refresh"
-                )));
-            }
-            Err(error) if fsmeta::is_exhausted(&error) => {
-                return Err(Error::io(&full_path, &error));
-            }
-            Err(_) => return Ok(Prepared::Unreadable),
-        };
-        let bytes = match fsmeta::read_stable(&full_path, &current, self.settings.max_file_size)? {
+        let bytes = match fsmeta::read_stable_fresh(&full_path, self.settings.max_file_size)? {
             Content::Text(bytes) => bytes,
             Content::Unreadable => return Ok(Prepared::Unreadable),
             Content::Binary | Content::TooLarge => {
@@ -694,6 +974,50 @@ impl Job<'_> {
             language, &bytes, &text, key,
         )?)))
     }
+}
+
+/// A single candidate runs inline; 2+ candidates fan out in parallel.
+const SMALL_CANDIDATE_BATCH: usize = 1;
+/// Up to this many warm candidates, indexed `blobs_key` lookups beat scanning every blob row.
+const INDEXED_LOOKUP_MAX: usize = 2_048;
+
+enum Scanned {
+    Known {
+        blob_id: Option<i64>,
+        reused: bool,
+    },
+    Unreadable,
+    Text {
+        language: Option<Language>,
+        bytes: Vec<u8>,
+        key: BlobKey,
+    },
+}
+
+fn build_reuse(
+    existing: &HashMap<String, FileRow>,
+    candidates: &[(&String, &Entry)],
+    trusted: impl Fn(&str, &FileRow) -> bool,
+) -> HashMap<ReuseKey, Option<i64>> {
+    if candidates.is_empty() || existing.is_empty() {
+        return HashMap::new();
+    }
+    if candidates.len() <= 64 {
+        let wanted: HashSet<&str> = candidates
+            .iter()
+            .map(|(path, _)| file_name(path))
+            .collect();
+        return existing
+            .iter()
+            .filter(|(path, row)| wanted.contains(file_name(path)) && trusted(path, row))
+            .map(|(path, row)| (reuse_key(path, &row.stat), row.blob_id))
+            .collect();
+    }
+    existing
+        .iter()
+        .filter(|(path, row)| trusted(path, row))
+        .map(|(path, row)| (reuse_key(path, &row.stat), row.blob_id))
+        .collect()
 }
 
 /// An unchanged file seen at a new path: its stat and file name.
@@ -746,7 +1070,7 @@ fn new_blob(language: Option<Language>, bytes: &[u8], text: &str, key: BlobKey) 
 }
 
 /// Bounded channel between the preparing pool and this thread, which owns the transaction.
-const CHANNEL_CAPACITY: usize = 64;
+const CHANNEL_CAPACITY: usize = 256;
 
 fn prepare_all<Item, P, W>(items: &[Item], prepare: P, mut write: W) -> Result<()>
 where
@@ -782,20 +1106,22 @@ const REEXTRACT_BATCH: usize = 256;
 /// Re-extracts every stored blob after an extractor change, without reading the disk.
 fn reextract_all(
     conn: &Connection,
+    ids: &mut BlobIds,
     names: &mut Names,
     ref_names: &mut refs::Pending,
     counts: &mut RefreshCounts,
 ) -> Result<()> {
-    let ids: Vec<i64> = conn
+    let blob_ids: Vec<i64> = conn
         .prepare("SELECT id FROM blobs ORDER BY id")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    reextract_blobs(conn, names, ref_names, counts, &ids)
+    reextract_blobs(conn, ids, names, ref_names, counts, &blob_ids)
 }
 
 /// Re-extracts the given blobs from their stored content and language.
 fn reextract_blobs(
     conn: &Connection,
+    blob_ids: &mut BlobIds,
     names: &mut Names,
     ref_names: &mut refs::Pending,
     counts: &mut RefreshCounts,
@@ -824,7 +1150,7 @@ fn reextract_blobs(
             .collect::<Result<_>>()?;
         for (id, extraction) in extracted {
             counts.parse_timeouts += u64::from(extraction.timed_out);
-            shard::replace_extraction(conn, names, ref_names, id, &extraction)?;
+            shard::replace_extraction(conn, blob_ids, names, ref_names, id, &extraction)?;
         }
     }
     Ok(())
@@ -851,7 +1177,7 @@ mod tests {
             stat,
             flags: FileFlags(0),
         };
-        let inventory = BTreeMap::from([("a.ts".to_owned(), entry)]);
+        let inventory = HashMap::from([("a.ts".to_owned(), entry)]);
         let candidates = |stored: Stat, last_scan: i64| {
             let row = FileRow {
                 blob_id: Some(1),

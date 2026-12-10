@@ -285,19 +285,29 @@ impl Reader<'_> {
         };
         let parse = |text: &Option<String>| {
             text.as_deref()
-                .map(|text| extract::extract(language, text))
+                .map(|text| extract::extract_symbols(language, text))
                 .unwrap_or_default()
         };
-        let (old_found, new_found) = (parse(&old), parse(&new));
+        let (old_found, new_found) = if old.is_some() && new.is_some() {
+            rayon::join(|| parse(&old), || parse(&new))
+        } else {
+            (parse(&old), parse(&new))
+        };
         if old_found.timed_out || new_found.timed_out {
             return Ok(Err(Unparsed::TimedOut));
+        }
+        if let Some(text) = old.as_deref() {
+            self.moves.seed_spans(at, false, text, &old_found.symbols);
+        }
+        if let Some(text) = new.as_deref() {
+            self.moves.seed_spans(at, true, text, &new_found.symbols);
         }
         let old = View::new(&old_found.symbols, old.as_deref(), &file.lines, false);
         let new = View::new(&new_found.symbols, new.as_deref(), &file.lines, true);
         if !old.agrees(&file.lines, false) || !new.agrees(&file.lines, true) {
             return Ok(Err(Unparsed::OutOfSync));
         }
-        Ok(Ok(self.symbols(at, &old, &new)))
+        Ok(Ok(self.symbols(at, &old, &new, blobs)))
     }
 
     /// Each changed line belongs to one definition around it (see `owner`). A definition is
@@ -307,7 +317,13 @@ impl Reader<'_> {
     ///
     /// Filler lines, without a letter or digit (blank lines, lone braces), do not count: diffs
     /// often match a `}` of one definition with the `}` of another.
-    fn symbols(&self, at: usize, old: &View, new: &View) -> (Vec<ChangedSymbol>, Vec<usize>) {
+    fn symbols(
+        &self,
+        at: usize,
+        old: &View,
+        new: &View,
+        blobs: &HashMap<String, Vec<u8>>,
+    ) -> (Vec<ChangedSymbol>, Vec<usize>) {
         let lines = &self.files[at].lines;
         let mut found: Vec<Found> = Vec::new();
         let mut whole: HashMap<(bool, usize), usize> = HashMap::new();
@@ -356,7 +372,7 @@ impl Reader<'_> {
         }
         let mut inner = Vec::new();
         for entry in &mut found {
-            inner.extend(self.find_moves(entry, at, old, new));
+            inner.extend(self.find_moves(entry, at, old, new, blobs));
         }
         found.extend(inner);
         let merged = pair_rewrites(&mut found, old, new);
@@ -382,7 +398,14 @@ impl Reader<'_> {
     /// Marks a wholly added or removed definition of file `at` moved when the diff has its text
     /// on the other side. Otherwise returns the moved definitions inside it, such as a method
     /// moved into a new class, and takes their lines from it.
-    fn find_moves(&self, entry: &mut Found, at: usize, old: &View, new: &View) -> Vec<Found> {
+    fn find_moves(
+        &self,
+        entry: &mut Found,
+        at: usize,
+        old: &View,
+        new: &View,
+        blobs: &HashMap<String, Vec<u8>>,
+    ) -> Vec<Found> {
         let (added, view, symbol) = match (entry.status, entry.old, entry.new) {
             (SymbolStatus::Added, _, Some(symbol)) => (true, new, symbol),
             // A copy's removed lines are still in its source.
@@ -399,7 +422,7 @@ impl Reader<'_> {
         let lines = &self.files[at].lines;
         let hunks: HashSet<u32> = entry.lines.iter().map(|&line| lines[line].hunk).collect();
         let place = |inner: usize| {
-            let place = self.moves.find(!added, &view.body(inner), at, &hunks)?;
+            let place = self.moves.find(!added, &view.body(inner), at, &hunks, blobs)?;
             Some(if added {
                 Move::From(place)
             } else {
@@ -833,23 +856,36 @@ impl<'a> Moves<'a> {
         }
     }
 
+    fn seed_spans(&self, at: usize, added: bool, text: &str, symbols: &[Symbol]) {
+        let cell = &self.spans[at][usize::from(added)];
+        if cell.get().is_some() {
+            return;
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let _ = cell.set(collect_spans(&lines, symbols));
+    }
+
     /// The spans of the definitions on one side of file `at`; none when it cannot be parsed.
-    fn spans(&self, at: usize, added: bool) -> &HashSet<Span> {
+    fn spans(&self, at: usize, added: bool, known_blobs: &HashMap<String, Vec<u8>>) -> &HashSet<Span> {
         self.spans[at][usize::from(added)].get_or_init(|| {
             let file = &self.files[at];
             let (path, side) = match added {
                 true => (file.path.as_str(), &file.new),
                 false => (file.old_path.as_deref().unwrap_or(&file.path), &file.old),
             };
-            let ids = match side {
-                Side::Blob(id) | Side::Hashed(id) => vec![id.clone()],
-                Side::Absent | Side::WorkingTree => Vec::new(),
-            };
-            let Ok(blobs) = git::read_blobs(self.root, &ids) else {
-                return HashSet::new();
+            let fetched;
+            let blobs = match side {
+                Side::Blob(id) | Side::Hashed(id) if !known_blobs.contains_key(id) => {
+                    let Ok(loaded) = git::read_blobs(self.root, std::slice::from_ref(id)) else {
+                        return HashSet::new();
+                    };
+                    fetched = loaded;
+                    &fetched
+                }
+                _ => known_blobs,
             };
             let Ok(Content::Text(text)) =
-                content(self.root, self.max_file_size, path, side, &blobs)
+                content(self.root, self.max_file_size, path, side, blobs)
             else {
                 return HashSet::new();
             };
@@ -857,14 +893,8 @@ impl<'a> Moves<'a> {
                 return HashSet::new();
             };
             let lines: Vec<&str> = text.lines().collect();
-            let found = extract::extract(language, &text);
-            let span = |symbol: &Symbol| {
-                let body: Vec<u32> = (symbol.start_line..=symbol.end_line)
-                    .filter(|&line| !is_filler(&lines, line))
-                    .collect();
-                Some((*body.first()?, *body.last()?, body.len()))
-            };
-            found.symbols.iter().filter_map(span).collect()
+            let found = extract::extract_symbols(language, &text);
+            collect_spans(&lines, &found.symbols)
         })
     }
 
@@ -873,7 +903,14 @@ impl<'a> Moves<'a> {
     /// inside a longer one (with a decorator, a doc comment, or more lines) is no move. Inside
     /// file `at`, the place must be in none of `hunks`, so a definition reindented or changed in
     /// line endings in place is not a move.
-    fn find(&self, added: bool, body: &[&str], at: usize, hunks: &HashSet<u32>) -> Option<Place> {
+    fn find(
+        &self,
+        added: bool,
+        body: &[&str],
+        at: usize,
+        hunks: &HashSet<u32>,
+        blobs: &HashMap<String, Vec<u8>>,
+    ) -> Option<Place> {
         let first = body.first()?;
         // As git's `--color-moved`: shorter text, such as `FAILED,` or `Long getId();`, also
         // occurs by chance.
@@ -898,7 +935,7 @@ impl<'a> Moves<'a> {
                 return None;
             }
             let span = (run[0].line, run[run.len() - 1].line, run.len());
-            if !self.spans(other, added).contains(&span) {
+            if !self.spans(other, added, blobs).contains(&span) {
                 return None;
             }
             let file = &self.files[other];
@@ -912,4 +949,25 @@ impl<'a> Moves<'a> {
             })
         })
     }
+}
+
+fn collect_spans(lines: &[&str], symbols: &[Symbol]) -> HashSet<Span> {
+    symbols
+        .iter()
+        .filter_map(|symbol| {
+            let mut first = None;
+            let mut last = 0;
+            let mut count = 0;
+            for line in symbol.start_line..=symbol.end_line {
+                if !is_filler(lines, line) {
+                    if first.is_none() {
+                        first = Some(line);
+                    }
+                    last = line;
+                    count += 1;
+                }
+            }
+            Some((first?, last, count))
+        })
+        .collect()
 }

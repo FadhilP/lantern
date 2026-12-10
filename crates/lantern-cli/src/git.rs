@@ -4,10 +4,11 @@
 //! external diff program, and without the index refresh that would rewrite `.git/index`. A clean
 //! filter still runs, as for any `git diff`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::thread;
 
 use serde::Serialize;
 
@@ -75,55 +76,66 @@ const SYMLINK_MODE: &str = "120000";
 /// The changes of `range` as `git diff` gives them. Without a range: the working tree and the
 /// index against HEAD, and the untracked files.
 pub(crate) fn diff(root: &Path, range: Option<&str>) -> Result<Diff> {
-    let working_tree = match range {
-        None => true,
-        Some(range) => single_revision(root, range)?,
+    let diff_args = [
+        "-c",
+        "diff.autoRefreshIndex=false",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--raw",
+        "-z",
+        "--patch",
+        "--unified=0",
+        "--no-abbrev",
+        // Copies only from files that the diff also changes; the "harder" search reads every file.
+        "--find-copies",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--inter-hunk-context=0",
+        "--submodule=short",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--end-of-options",
+        range.unwrap_or("HEAD"),
+        "--",
+    ];
+    let (working_tree, output, untracked) = match range {
+        Some(range) => thread::scope(|scope| -> Result<_> {
+            let rev = scope.spawn(|| single_revision(root, range));
+            let diff = run(root, &diff_args);
+            let working_tree = rev
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            Ok((working_tree, diff?, None))
+        })?,
+        None => thread::scope(|scope| -> Result<_> {
+            let ls = scope.spawn(|| run(root, &["ls-files", "--others", "--exclude-standard", "-z"]));
+            let diff = run(root, &diff_args);
+            let untracked = ls
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+            Ok((true, diff?, Some(untracked)))
+        })?,
     };
-    let output = run(
-        root,
-        &[
-            "-c",
-            "diff.autoRefreshIndex=false",
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--raw",
-            "-z",
-            "--patch",
-            "--unified=0",
-            "--no-abbrev",
-            // Copies only from files that the diff also changes; the "harder" search reads every file.
-            "--find-copies",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-relative",
-            "--inter-hunk-context=0",
-            "--submodule=short",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--end-of-options",
-            range.unwrap_or("HEAD"),
-            "--",
-        ],
-    )?;
     if !output.status.success() {
         return Err(diff_failed(root, range, &output));
     }
     let mut hasher = blake3::Hasher::new();
     hasher.update(&output.stdout);
     let mut files = parse(&output.stdout, working_tree)?;
-    if range.is_none() {
-        let untracked = run(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    if let Some(untracked) = untracked {
         if !untracked.status.success() {
             return Err(failed("git ls-files", &untracked));
         }
         hasher.update(&untracked.stdout);
+        let canonical_root = std::fs::canonicalize(root).ok();
         let paths = untracked.stdout.split(|&byte| byte == 0);
         files.extend(paths.filter_map(|path| {
             let path = std::str::from_utf8(path).ok()?;
             // Also leaves out a nested repository, which git lists as `dir/`.
-            if !inside_file(root, path) {
+            if !inside_file_in(root, canonical_root.as_deref(), path) {
                 return None;
             }
             Some(FileDiff {
@@ -174,15 +186,20 @@ fn single_revision(root: &Path, range: &str) -> Result<bool> {
 /// A regular file at `path` in `root`, and inside it: a symbolic link or a junction on the way
 /// can lead outside.
 pub(crate) fn inside_file(root: &Path, path: &str) -> bool {
+    let canonical_root = std::fs::canonicalize(root).ok();
+    inside_file_in(root, canonical_root.as_deref(), path)
+}
+
+fn inside_file_in(root: &Path, canonical_root: Option<&Path>, path: &str) -> bool {
+    let Some(canonical_root) = canonical_root else {
+        return false;
+    };
     let full = root.join(path);
     let regular = full
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.is_file());
     // Both in the same form: a long Windows path keeps its `\\?\` prefix.
-    let real = std::fs::canonicalize(&full);
-    regular
-        && real
-            .is_ok_and(|real| std::fs::canonicalize(root).is_ok_and(|root| real.starts_with(root)))
+    regular && std::fs::canonicalize(&full).is_ok_and(|real| real.starts_with(canonical_root))
 }
 
 /// The contents of `ids`, read by one `git cat-file --batch`. An object that git does not have
@@ -192,6 +209,12 @@ pub(crate) fn read_blobs(root: &Path, ids: &[String]) -> Result<HashMap<String, 
     if ids.is_empty() {
         return Ok(blobs);
     }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(ids.len());
+    let unique: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| seen.insert(id))
+        .collect();
     let mut child = command(root)
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
@@ -202,12 +225,17 @@ pub(crate) fn read_blobs(root: &Path, ids: &[String]) -> Result<HashMap<String, 
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(Error::failure("git cat-file has no pipes"));
     };
-    let request: String = ids.iter().map(|id| format!("{id}\n")).collect();
+    let mut request = String::with_capacity(unique.len() * 41);
+    for id in &unique {
+        request.push_str(id);
+        request.push('\n');
+    }
     // A separate writer, so a full output pipe cannot block git while it waits for input.
-    let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
+    let writer = thread::spawn(move || stdin.write_all(request.as_bytes()));
     let mut reader = BufReader::new(stdout);
-    for id in ids {
-        let mut header = String::new();
+    let mut header = String::new();
+    for id in unique {
+        header.clear();
         reader.read_line(&mut header).map_err(read_failed)?;
         if header.trim_end().ends_with(" missing") {
             continue;
@@ -222,7 +250,7 @@ pub(crate) fn read_blobs(root: &Path, ids: &[String]) -> Result<HashMap<String, 
         let mut data = vec![0; size + 1];
         reader.read_exact(&mut data).map_err(read_failed)?;
         data.truncate(size);
-        blobs.insert(id.clone(), data);
+        blobs.insert(id.to_owned(), data);
     }
     drop(reader);
     let written = writer

@@ -29,27 +29,26 @@ CREATE TABLE meta (
 );
 CREATE TABLE blobs (
   id INTEGER PRIMARY KEY,
-  key BLOB NOT NULL UNIQUE,
+  key BLOB NOT NULL,
   language TEXT,
   lines INTEGER NOT NULL,
   content BLOB NOT NULL,
   -- Parse timeouts in a row; a timed-out blob is parsed again on later refreshes.
   timeouts INTEGER NOT NULL DEFAULT 0
 );
--- The postings of one trigram for a block of blob ids; see `store::trigram`.
+-- Packed trigram buckets for a block of blob ids; see `store::trigram`.
 CREATE TABLE trigrams (
-  block INTEGER NOT NULL,
-  trigram INTEGER NOT NULL,
-  postings BLOB NOT NULL,
-  PRIMARY KEY (block, trigram)
-) WITHOUT ROWID;
+  k INTEGER PRIMARY KEY,
+  entries BLOB NOT NULL
+);
 CREATE TABLE names (
   id INTEGER PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  initials TEXT NOT NULL
+  name TEXT NOT NULL,
+  -- NULL for names that only appear in references, so symbol indexes skip them.
+  initials TEXT
 );
 CREATE VIRTUAL TABLE names_fts USING fts5(
-  name, content='names', content_rowid='id', tokenize='trigram'
+  name, content='names', content_rowid='id', tokenize='trigram', columnsize=0, detail=none
 );
 CREATE TABLE symbols (
   id INTEGER PRIMARY KEY,
@@ -88,23 +87,35 @@ CREATE TABLE files (
 
 /// A new shard builds these after its first load: one sorted build is faster than a row at a time.
 const INDEXES: &str = r"
+CREATE UNIQUE INDEX IF NOT EXISTS blobs_key ON blobs(key);
 CREATE INDEX IF NOT EXISTS blobs_timeouts ON blobs(timeouts) WHERE timeouts > 0;
 -- A blobs row shares its page with the content; `code --language` reads this instead.
-CREATE INDEX IF NOT EXISTS blobs_language ON blobs(language);
+CREATE INDEX IF NOT EXISTS blobs_language ON blobs(language) WHERE language IS NOT NULL;
 CREATE INDEX IF NOT EXISTS names_nocase ON names(name COLLATE NOCASE);
-CREATE INDEX IF NOT EXISTS names_initials ON names(initials);
+CREATE INDEX IF NOT EXISTS names_initials ON names(initials) WHERE initials IS NOT NULL;
 CREATE INDEX IF NOT EXISTS symbols_name ON symbols(name_id);
 CREATE INDEX IF NOT EXISTS symbols_blob ON symbols(blob_id, line);
 CREATE INDEX IF NOT EXISTS files_blob ON files(blob_id);
+CREATE INDEX IF NOT EXISTS files_unreadable ON files(flags) WHERE flags & 4 != 0;
 ";
 
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     let conn = super::open(path, SCHEMA)?;
     // Freed cells and pages are zeroed; stale copies in page gaps stay until a rebuild.
     // The writer touches index pages at random; with the 2 MB default cache it rereads them.
+    // Autocheckpoint at 4000 pages (~32 MiB) so multi-file edits don't stall on commit.
+    // Close skips its checkpoint: its disk flush costs ~100 ms on Windows. `refresh` empties the WAL
+    // when a commit removes content or the WAL grows past `WAL_LIMIT`.
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.execute_batch(
-        "PRAGMA secure_delete = ON; PRAGMA cache_size = -65536; PRAGMA threads = 4",
+        "PRAGMA secure_delete = ON; PRAGMA cache_size = -65536; PRAGMA threads = 4; PRAGMA wal_autocheckpoint = 4000",
     )?;
+    Ok(conn)
+}
+
+pub(crate) fn open_staging(path: &Path) -> Result<Connection> {
+    let conn = super::open_staging(path, SCHEMA)?;
+    conn.execute_batch("PRAGMA cache_size = -65536; PRAGMA threads = 4")?;
     Ok(conn)
 }
 
@@ -236,6 +247,13 @@ pub(crate) fn file_languages(conn: &Connection) -> Result<Vec<(String, Option<St
 
 pub(crate) type BlobKey = [u8; 32];
 
+pub(crate) fn blob_id_by_key(conn: &Connection, key: &BlobKey) -> Result<Option<i64>> {
+    Ok(conn
+        .prepare_cached("SELECT id FROM blobs WHERE key = ?1")?
+        .query_row([key.as_slice()], |row| row.get(0))
+        .optional()?)
+}
+
 pub(crate) fn blob_keys(conn: &Connection) -> Result<HashMap<BlobKey, i64>> {
     let mut statement = conn.prepare("SELECT key, id FROM blobs")?;
     let rows = statement.query_map([], |row| {
@@ -323,7 +341,7 @@ pub(crate) fn delete_unused_names(conn: &Connection) -> Result<()> {
     conn.execute(
         &format!(
             "INSERT INTO names_fts (names_fts, rowid, name)
-             SELECT 'delete', n.id, n.name FROM names n WHERE {UNUSED}"
+             SELECT 'delete', n.id, n.name FROM names n WHERE n.initials IS NOT NULL AND {UNUSED}"
         ),
         [],
     )?;
@@ -365,31 +383,54 @@ impl From<Extraction> for Extracted {
 pub(crate) struct BlobIds {
     /// Descending, so the smallest gap is last.
     gaps: Vec<i64>,
+    gaps_loaded: bool,
     next: i64,
+    next_symbol: i64,
 }
 
 impl BlobIds {
     pub(crate) fn load(conn: &Connection) -> Result<Self> {
-        let mut ids: Vec<i64> = conn
-            .prepare("SELECT id FROM blobs")?
-            .query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        ids.sort_unstable();
-        let mut gaps = Vec::new();
-        let mut next = 1;
-        for id in ids {
-            gaps.extend(next..id);
-            next = id + 1;
-        }
-        gaps.reverse();
-        Ok(Self { gaps, next })
+        let (count, max_id, next_symbol): (i64, i64, i64) = conn.query_row(
+            "SELECT (SELECT count(*) FROM blobs),
+                    (SELECT coalesce(max(id), 0) FROM blobs),
+                    (SELECT coalesce(max(id), 0) + 1 FROM symbols)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(Self {
+            gaps: Vec::new(),
+            gaps_loaded: count == max_id,
+            next: max_id + 1,
+            next_symbol,
+        })
     }
 
-    fn take(&mut self) -> i64 {
-        self.gaps.pop().unwrap_or_else(|| {
+    fn take(&mut self, conn: &Connection) -> Result<i64> {
+        if !self.gaps_loaded {
+            let mut ids: Vec<i64> = conn
+                .prepare("SELECT id FROM blobs")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids.sort_unstable();
+            let mut next = 1;
+            for id in ids {
+                self.gaps.extend(next..id);
+                next = id + 1;
+            }
+            self.gaps.reverse();
+            self.next = next;
+            self.gaps_loaded = true;
+        }
+        Ok(self.gaps.pop().unwrap_or_else(|| {
             self.next += 1;
             self.next - 1
-        })
+        }))
+    }
+
+    fn take_symbols(&mut self, count: usize) -> i64 {
+        let first = self.next_symbol;
+        self.next_symbol += i64::try_from(count).unwrap_or(0);
+        first
     }
 }
 
@@ -401,7 +442,7 @@ pub(crate) fn insert_blob(
     refs: &mut refs::Pending,
     blob: &NewBlob,
 ) -> Result<i64> {
-    let id = ids.take();
+    let id = ids.take(conn)?;
     conn.prepare_cached(
         "INSERT INTO blobs (id, key, language, lines, content, timeouts)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -415,44 +456,45 @@ pub(crate) fn insert_blob(
         blob.extraction.timed_out
     ])?;
     trigrams.add(conn, id, &blob.trigrams)?;
-    insert_extraction(conn, names, refs, id, &blob.extraction)?;
+    insert_extraction(conn, ids, names, refs, id, &blob.extraction)?;
     Ok(id)
 }
 
 pub(crate) fn insert_extraction(
     conn: &Connection,
+    ids: &mut BlobIds,
     names: &mut Names,
     refs: &mut refs::Pending,
     blob_id: i64,
     extraction: &Extracted,
 ) -> Result<()> {
     // Explicit ids, so a reference can store its enclosing symbol as a place in this list.
-    let first_symbol: i64 = conn
-        .prepare_cached("SELECT coalesce(max(id), 0) + 1 FROM symbols")?
-        .query_row([], |row| row.get(0))?;
-    for (id, symbol) in (first_symbol..).zip(&extraction.symbols) {
-        let name_id = names.id(conn, &symbol.name)?;
-        conn.prepare_cached(
+    let first_symbol = ids.take_symbols(extraction.symbols.len());
+    if !extraction.symbols.is_empty() {
+        let mut insert_symbol = conn.prepare_cached(
             "INSERT INTO symbols
                (id, blob_id, name_id, kind, container, line, col, end_line, start_line)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?
-        .execute(params![
-            id,
-            blob_id,
-            name_id,
-            symbol.kind,
-            symbol.container,
-            symbol.line,
-            symbol.col,
-            symbol.end_line,
-            symbol.start_line
-        ])?;
+        )?;
+        for (id, symbol) in (first_symbol..).zip(&extraction.symbols) {
+            let name_id = names.symbol_id(conn, &symbol.name)?;
+            insert_symbol.execute(params![
+                id,
+                blob_id,
+                name_id,
+                symbol.kind,
+                symbol.container,
+                symbol.line,
+                symbol.col,
+                symbol.end_line,
+                symbol.start_line
+            ])?;
+        }
     }
     let name_ids: Vec<i64> = extraction
         .refs
         .names()
-        .map(|name| names.id(conn, name))
+        .map(|name| names.ref_id(conn, name))
         .collect::<Result<_>>()?;
     refs.insert(conn, blob_id, first_symbol, &name_ids, &extraction.refs)?;
     Ok(())
@@ -469,13 +511,14 @@ pub(crate) fn timed_out_blobs(conn: &Connection, max: i64) -> Result<Vec<i64>> {
 /// Replaces a blob's symbols and references, and records whether its parse timed out.
 pub(crate) fn replace_extraction(
     conn: &Connection,
+    ids: &mut BlobIds,
     names: &mut Names,
     refs: &mut refs::Pending,
     blob_id: i64,
     extraction: &Extracted,
 ) -> Result<()> {
     delete_extraction(conn, refs, blob_id)?;
-    insert_extraction(conn, names, refs, blob_id, extraction)?;
+    insert_extraction(conn, ids, names, refs, blob_id, extraction)?;
     conn.prepare_cached(
         "UPDATE blobs SET timeouts = CASE WHEN ?2 THEN timeouts + 1 ELSE 0 END WHERE id = ?1",
     )?
@@ -492,10 +535,18 @@ fn delete_extraction(conn: &Connection, refs: &mut refs::Pending, blob_id: i64) 
 
 /// Decompresses one blob.
 pub(crate) fn blob_text(conn: &Connection, blob_id: i64) -> Result<String> {
-    let compressed: Vec<u8> = conn
-        .prepare_cached("SELECT content FROM blobs WHERE id = ?1")?
-        .query_row([blob_id], |row| row.get(0))?;
-    decompress(&compressed)
+    let mut statement = conn.prepare_cached("SELECT content FROM blobs WHERE id = ?1")?;
+    let mut rows = statement.query([blob_id])?;
+    let Some(row) = rows.next()? else {
+        return Err(Error::failure(
+            "corrupt blob; run `lantern index --rebuild`",
+        ));
+    };
+    let compressed = row
+        .get_ref(0)?
+        .as_blob()
+        .map_err(|_| Error::failure("corrupt blob; run `lantern index --rebuild`"))?;
+    decompress(compressed)
 }
 
 /// Blobs are about 8% smaller than at level 3, for about 3 times the CPU time. The threads that
@@ -525,16 +576,33 @@ pub(crate) fn decompress(compressed: &[u8]) -> Result<String> {
         static CONTEXT: RefCell<zstd::zstd_safe::DCtx<'static>> =
             RefCell::new(zstd::zstd_safe::DCtx::create());
     }
-    let mut bytes = Vec::new();
-    CONTEXT
-        .with_borrow_mut(|context| {
-            zstd::stream::read::Decoder::with_context(compressed, context).read_to_end(&mut bytes)
-        })
-        .map_err(|error| {
-            Error::failure(format!(
-                "corrupt blob: {error}; run `lantern index --rebuild`"
-            ))
-        })?;
+    let mut bytes = if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(compressed)
+        && let Ok(size) = usize::try_from(size)
+    {
+        let mut out = Vec::with_capacity(size);
+        CONTEXT
+            .with_borrow_mut(|context| context.decompress(&mut out, compressed))
+            .map_err(|code| {
+                let name = zstd::zstd_safe::get_error_name(code);
+                Error::failure(format!(
+                    "corrupt blob: {name}; run `lantern index --rebuild`"
+                ))
+            })?;
+        out
+    } else {
+        let mut out = Vec::new();
+        CONTEXT
+            .with_borrow_mut(|context| {
+                zstd::stream::read::Decoder::with_context(compressed, context).read_to_end(&mut out)
+            })
+            .map_err(|error| {
+                Error::failure(format!(
+                    "corrupt blob: {error}; run `lantern index --rebuild`"
+                ))
+            })?;
+        out
+    };
+    bytes.shrink_to_fit();
     Ok(String::from_utf8(bytes)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
@@ -553,6 +621,8 @@ pub struct Counts {
     pub unreadable_files: u64,
 }
 
+const _: () = assert!(FileFlags::UNREADABLE == 4);
+
 pub(crate) fn counts(conn: &Connection) -> Result<Counts> {
     Ok(conn.query_row(
         "SELECT (SELECT count(*) FROM files),
@@ -561,8 +631,8 @@ pub(crate) fn counts(conn: &Connection) -> Result<Counts> {
                 (SELECT count(*) FROM symbols),
                 (SELECT coalesce(sum(count), 0) FROM refs),
                 (SELECT count(*) FROM files f JOIN blobs b ON b.id = f.blob_id WHERE b.timeouts > 0),
-                (SELECT count(*) FROM files WHERE flags & ?1)",
-        [FileFlags::UNREADABLE],
+                (SELECT count(*) FROM files WHERE flags & 4 != 0)",
+        [],
         |row| {
             Ok(Counts {
                 files: row.get::<_, i64>(0)?.unsigned_abs(),
@@ -591,8 +661,8 @@ pub struct Incomplete {
 pub(crate) fn incomplete(conn: &Connection) -> Result<Incomplete> {
     Ok(conn.query_row(
         "SELECT (SELECT count(*) FROM files f JOIN blobs b ON b.id = f.blob_id WHERE b.timeouts > 0),
-                (SELECT count(*) FROM files WHERE flags & ?1)",
-        [FileFlags::UNREADABLE],
+                (SELECT count(*) FROM files WHERE flags & 4 != 0)",
+        [],
         |row| {
             Ok(Incomplete {
                 unparsed_files: row.get::<_, i64>(0)?.unsigned_abs(),
@@ -604,32 +674,133 @@ pub(crate) fn incomplete(conn: &Connection) -> Result<Incomplete> {
 }
 
 /// Interned identifiers. A secure refresh deletes unused ones.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Names {
-    ids: HashMap<String, i64>,
+    /// Maps name to `(id, has_symbol)`.
+    ids: HashMap<String, (i64, bool)>,
+    started_empty: bool,
+    next_id: i64,
+    defer_fts: bool,
 }
 
 impl Names {
-    pub fn id(&mut self, conn: &Connection, name: &str) -> Result<i64> {
-        if let Some(&id) = self.ids.get(name) {
+    pub(crate) fn load(conn: &Connection) -> Result<Self> {
+        let has_rows = conn
+            .prepare_cached("SELECT 1 FROM names LIMIT 1")?
+            .exists([])?;
+        let started_empty = !has_rows;
+        Ok(Self {
+            ids: HashMap::new(),
+            started_empty,
+            next_id: 1,
+            defer_fts: started_empty,
+        })
+    }
+
+    pub(crate) fn symbol_id(&mut self, conn: &Connection, name: &str) -> Result<i64> {
+        if let Some(&(id, has_symbol)) = self.ids.get(name) {
+            if has_symbol {
+                return Ok(id);
+            }
+            self.promote_symbol(conn, id, name)?;
+            if let Some(entry) = self.ids.get_mut(name) {
+                entry.1 = true;
+            }
             return Ok(id);
         }
-        let existing: Option<i64> = conn
-            .prepare_cached("SELECT id FROM names WHERE name = ?1")?
-            .query_row([name], |row| row.get(0))
-            .optional()?;
-        let id = if let Some(id) = existing {
+        let id = if self.started_empty {
+            let id = self.next_id;
+            self.next_id += 1;
+            conn.prepare_cached("INSERT INTO names (id, name, initials) VALUES (?1, ?2, ?3)")?
+                .execute(params![id, name, initials(name)])?;
+            if !self.defer_fts {
+                conn.prepare_cached("INSERT INTO names_fts (rowid, name) VALUES (?1, ?2)")?
+                    .execute(params![id, name])?;
+            }
             id
         } else {
-            conn.prepare_cached("INSERT INTO names (name, initials) VALUES (?1, ?2)")?
-                .execute(params![name, initials(name)])?;
-            let id = conn.last_insert_rowid();
+            let existing: Option<(i64, bool)> = conn
+                .prepare_cached(
+                    "SELECT id, initials IS NOT NULL FROM names \
+                     WHERE name COLLATE NOCASE = ?1 AND name = ?1",
+                )?
+                .query_row([name], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            match existing {
+                Some((id, true)) => id,
+                Some((id, false)) => {
+                    self.promote_symbol(conn, id, name)?;
+                    id
+                }
+                None => {
+                    conn.prepare_cached("INSERT INTO names (name, initials) VALUES (?1, ?2)")?
+                        .execute(params![name, initials(name)])?;
+                    let id = conn.last_insert_rowid();
+                    if !self.defer_fts {
+                        conn.prepare_cached(
+                            "INSERT INTO names_fts (rowid, name) VALUES (?1, ?2)",
+                        )?
+                        .execute(params![id, name])?;
+                    }
+                    id
+                }
+            }
+        };
+        self.ids.insert(name.to_owned(), (id, true));
+        Ok(id)
+    }
+
+    pub(crate) fn ref_id(&mut self, conn: &Connection, name: &str) -> Result<i64> {
+        if let Some(&(id, _)) = self.ids.get(name) {
+            return Ok(id);
+        }
+        let (id, has_symbol) = if self.started_empty {
+            let id = self.next_id;
+            self.next_id += 1;
+            conn.prepare_cached("INSERT INTO names (id, name, initials) VALUES (?1, ?2, NULL)")?
+                .execute(params![id, name])?;
+            (id, false)
+        } else {
+            let existing: Option<(i64, bool)> = conn
+                .prepare_cached(
+                    "SELECT id, initials IS NOT NULL FROM names \
+                     WHERE name COLLATE NOCASE = ?1 AND name = ?1",
+                )?
+                .query_row([name], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            match existing {
+                Some(pair) => pair,
+                None => {
+                    conn.prepare_cached("INSERT INTO names (name, initials) VALUES (?1, NULL)")?
+                        .execute(params![name])?;
+                    (conn.last_insert_rowid(), false)
+                }
+            }
+        };
+        self.ids.insert(name.to_owned(), (id, has_symbol));
+        Ok(id)
+    }
+
+    pub(crate) fn finish_fts(&mut self, conn: &Connection) -> Result<()> {
+        if self.defer_fts {
+            conn.execute(
+                "INSERT INTO names_fts (rowid, name)
+                 SELECT id, name FROM names WHERE initials IS NOT NULL",
+                [],
+            )?;
+            self.defer_fts = false;
+        }
+        Ok(())
+    }
+
+    fn promote_symbol(&self, conn: &Connection, id: i64, name: &str) -> Result<()> {
+        conn.prepare_cached("UPDATE names SET initials = ?2 WHERE id = ?1")?
+            .execute(params![id, initials(name)])?;
+        if !self.defer_fts {
             conn.prepare_cached("INSERT INTO names_fts (rowid, name) VALUES (?1, ?2)")?
                 .execute(params![id, name])?;
-            id
-        };
-        self.ids.insert(name.to_owned(), id);
-        Ok(id)
+        }
+        Ok(())
     }
 }
 

@@ -5,15 +5,16 @@ use std::io::Write;
 
 use crate::changes::{ChangedFile, ChangedLine, Move, SymbolStatus, Unparsed};
 use crate::error::Error;
-use crate::extract::SymbolKind;
+use crate::extract::{RefKind, SymbolKind};
 use crate::git::FileStatus;
-use crate::query::Page;
 use crate::query::code::CodeHit;
-use crate::query::graph::{Graph, SharedName};
+use crate::query::graph::{Edge, Graph, Node, SharedName};
 use crate::query::outline::{Outline, OutlineNode};
 use crate::query::refs::RefHit;
 use crate::query::symbols::SymbolHit;
-use serde::Serialize;
+use crate::query::{Freshness, Page};
+use serde::ser::SerializeSeq;
+use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 
 /// Document schema version; every stdout document carries it.
@@ -103,21 +104,10 @@ impl Printer {
     /// Prints a graph; `max_bytes` drops the last nodes found, with their edges, until it fits.
     pub fn graph(&self, graph: &Graph, max_bytes: Option<u64>, empty: &str) -> Result<(), Error> {
         let render = |keep: usize| {
-            let mut kept = graph.clone();
-            kept.nodes.truncate(keep);
-            kept.edges.retain(|edge| edge.from < keep && edge.to < keep);
-            kept.roots.retain(|&root| root < keep);
-            kept.truncated |= keep < graph.nodes.len();
             if !self.json {
-                return joined(&graph_lines(&kept), empty);
+                return render_graph_text(graph, keep, empty);
             }
-            let mut document = to_value(&kept);
-            document["schema"] = json!(SCHEMA);
-            if graph.nodes.is_empty() {
-                document["hint"] = json!(hint(empty));
-            }
-            drop_nulls(&mut document);
-            document.to_string()
+            render_graph_json(graph, keep, empty)
         };
         emit(&fit(graph.nodes.len(), max_bytes, render)?)
     }
@@ -363,53 +353,256 @@ fn outline_lines(nodes: &[OutlineNode], depth: usize, lines: &mut Vec<String>) {
 
 /// `-- truncated` first when cut, and a line for names with several definitions; then nodes as
 /// `id kind name path:line`, then edges as `from -> to kind at line N` of the `from` node's file.
-fn graph_lines(graph: &Graph) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    if graph.truncated {
-        lines.push("-- truncated".to_owned());
-    }
-    if !graph.shared_names.is_empty() && !graph.nodes.is_empty() {
-        let names: Vec<String> = graph
-            .shared_names
-            .iter()
-            .map(|SharedName { name, definitions }| format!("{name} ({definitions})"))
-            .collect();
-        lines.push(format!(
-            "-- shared names: {}; edges link by name, so one can mean another definition. Edges in the same file come first",
-            names.join(", ")
-        ));
-    }
-    lines.extend(graph.nodes.iter().map(|node| {
-        let root = if graph.roots.contains(&node.id) {
-            " (root)"
-        } else {
-            ""
-        };
-        if node.kind == "file" {
-            return format!("{} file {}{root}", node.id, node.path);
+fn render_graph_text(graph: &Graph, keep: usize, empty: &str) -> String {
+    let nodes = &graph.nodes[..keep];
+    let truncated = graph.truncated || keep < graph.nodes.len();
+    let mut out = String::with_capacity(nodes.len() * 64 + graph.edges.len() * 28);
+    let mut need_newline = false;
+    let push_nl = |out: &mut String, need_newline: &mut bool| {
+        if *need_newline {
+            out.push('\n');
         }
-        format!(
-            "{} {} {} {}:{}{root}",
-            node.id,
-            node.kind,
-            qualified(node.container.as_deref(), &node.name),
-            node.path,
-            node.line
-        )
-    }));
-    lines.extend(graph.edges.iter().map(|edge| {
-        format!(
-            "{} -> {} {} at line {}",
-            edge.from,
-            edge.to,
-            edge.kind.as_str(),
-            edge.line
-        )
-    }));
-    if !graph.unresolved.is_empty() {
-        lines.push(format!("unresolved: {}", graph.unresolved.join(", ")));
+        *need_newline = true;
+    };
+    if truncated {
+        push_nl(&mut out, &mut need_newline);
+        out.push_str("-- truncated");
     }
-    lines
+    if !graph.shared_names.is_empty() && !nodes.is_empty() {
+        push_nl(&mut out, &mut need_newline);
+        out.push_str("-- shared names: ");
+        for (index, SharedName { name, definitions }) in graph.shared_names.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            push_escaped(&mut out, name);
+            out.push_str(" (");
+            push_usize(&mut out, *definitions);
+            out.push(')');
+        }
+        out.push_str("; edges link by name, so one can mean another definition. Edges in the same file come first");
+    }
+    let mut root_at = 0;
+    for node in nodes {
+        push_nl(&mut out, &mut need_newline);
+        while graph.roots.get(root_at).is_some_and(|&root| root < node.id) {
+            root_at += 1;
+        }
+        let is_root = graph.roots.get(root_at) == Some(&node.id);
+        push_usize(&mut out, node.id);
+        if node.kind == "file" {
+            out.push_str(" file ");
+            push_escaped(&mut out, &node.path);
+        } else {
+            out.push(' ');
+            out.push_str(node.kind);
+            out.push(' ');
+            if let Some(container) = node.container.as_deref() {
+                push_escaped(&mut out, container);
+                out.push('.');
+            }
+            push_escaped(&mut out, &node.name);
+            out.push(' ');
+            push_escaped(&mut out, &node.path);
+            out.push(':');
+            push_usize(&mut out, node.line as usize);
+        }
+        if is_root {
+            out.push_str(" (root)");
+        }
+    }
+    for edge in &graph.edges {
+        if edge.from < keep && edge.to < keep {
+            push_nl(&mut out, &mut need_newline);
+            push_usize(&mut out, edge.from);
+            out.push_str(" -> ");
+            push_usize(&mut out, edge.to);
+            out.push(' ');
+            out.push_str(edge.kind.as_str());
+            out.push_str(" at line ");
+            push_usize(&mut out, edge.line as usize);
+        }
+    }
+    if !graph.unresolved.is_empty() {
+        push_nl(&mut out, &mut need_newline);
+        out.push_str("unresolved: ");
+        for (index, name) in graph.unresolved.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            push_escaped(&mut out, name);
+        }
+    }
+    if out.is_empty() {
+        return empty.to_owned();
+    }
+    out
+}
+
+fn render_graph_json(graph: &Graph, keep: usize, empty: &str) -> String {
+    // Field order matches `serde_json::Map` (alphabetical) so output matches `to_value`.
+    #[derive(Serialize)]
+    struct GraphJson<'a> {
+        edges: KeptEdges<'a>,
+        freshness: Freshness,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hint: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        indexed_at: Option<i64>,
+        nodes: KeptNodes<'a>,
+        resolution: &'static str,
+        roots: KeptRoots<'a>,
+        schema: u32,
+        #[serde(skip_serializing_if = "KeptSharedNames::is_empty")]
+        shared_names: KeptSharedNames<'a>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
+        #[serde(skip_serializing_if = "slice_is_empty")]
+        unresolved: &'a [String],
+    }
+
+    struct KeptEdges<'a>(&'a [Edge], usize);
+    impl Serialize for KeptEdges<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            #[derive(Serialize)]
+            struct EdgeJson {
+                from: usize,
+                kind: RefKind,
+                line: u32,
+                to: usize,
+            }
+            let mut seq = serializer.serialize_seq(None)?;
+            for edge in self.0 {
+                if edge.from < self.1 && edge.to < self.1 {
+                    seq.serialize_element(&EdgeJson {
+                        from: edge.from,
+                        kind: edge.kind,
+                        line: edge.line,
+                        to: edge.to,
+                    })?;
+                }
+            }
+            seq.end()
+        }
+    }
+
+    struct KeptNodes<'a>(&'a [Node]);
+    impl Serialize for KeptNodes<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            #[derive(Serialize)]
+            struct NodeJson<'a> {
+                #[serde(skip_serializing_if = "Option::is_none")]
+                container: Option<&'a str>,
+                id: usize,
+                kind: &'static str,
+                line: u32,
+                name: &'a str,
+                path: &'a str,
+            }
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for node in self.0 {
+                seq.serialize_element(&NodeJson {
+                    container: node.container.as_deref(),
+                    id: node.id,
+                    kind: node.kind,
+                    line: node.line,
+                    name: &node.name,
+                    path: &node.path,
+                })?;
+            }
+            seq.end()
+        }
+    }
+
+    struct KeptRoots<'a>(&'a [usize], usize);
+    impl Serialize for KeptRoots<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut seq = serializer.serialize_seq(None)?;
+            for &root in self.0 {
+                if root < self.1 {
+                    seq.serialize_element(&root)?;
+                }
+            }
+            seq.end()
+        }
+    }
+
+    struct KeptSharedNames<'a>(&'a [SharedName]);
+    impl KeptSharedNames<'_> {
+        fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+    }
+    impl Serialize for KeptSharedNames<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            #[derive(Serialize)]
+            struct SharedNameJson<'a> {
+                definitions: usize,
+                name: &'a str,
+            }
+            let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+            for item in self.0 {
+                seq.serialize_element(&SharedNameJson {
+                    definitions: item.definitions,
+                    name: &item.name,
+                })?;
+            }
+            seq.end()
+        }
+    }
+
+    fn slice_is_empty<T>(slice: &[T]) -> bool {
+        slice.is_empty()
+    }
+
+    let view = GraphJson {
+        edges: KeptEdges(&graph.edges, keep),
+        freshness: graph.freshness,
+        hint: graph.nodes.is_empty().then(|| hint(empty)).flatten(),
+        indexed_at: graph.indexed_at,
+        nodes: KeptNodes(&graph.nodes[..keep]),
+        resolution: graph.resolution,
+        roots: KeptRoots(&graph.roots, keep),
+        schema: SCHEMA,
+        shared_names: KeptSharedNames(&graph.shared_names),
+        truncated: graph.truncated || keep < graph.nodes.len(),
+        unresolved: &graph.unresolved,
+    };
+    serde_json::to_string(&view).expect("graph serializes to JSON")
+}
+
+fn push_usize(out: &mut String, mut value: usize) {
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[at..]` contains only ASCII digits `'0'..='9'`.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[at..]) });
+}
+
+fn push_escaped(out: &mut String, text: &str) {
+    if text
+        .bytes()
+        .all(|b| (0x20..0x7F).contains(&b) || b == b'\t')
+    {
+        out.push_str(text);
+        return;
+    }
+    for c in text.chars() {
+        if c.is_control() && c != '\t' {
+            for escaped in c.escape_debug() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(c);
+        }
+    }
 }
 
 fn kind_in(kind: SymbolKind, container: Option<&str>) -> String {
@@ -438,15 +631,15 @@ fn joined(lines: &[String], empty: &str) -> String {
     }
     // Each element is one line: a newline in a file name must not print a fake result line, and
     // an escape sequence must not reach the terminal.
-    let escape = |line: &String| {
-        line.chars()
-            .map(|c| match c.is_control() && c != '\t' {
-                true => c.escape_debug().to_string(),
-                false => c.to_string(),
-            })
-            .collect::<String>()
-    };
-    lines.iter().map(escape).collect::<Vec<_>>().join("\n")
+    let capacity: usize = lines.iter().map(String::len).sum::<usize>() + lines.len();
+    let mut out = String::with_capacity(capacity);
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        push_escaped(&mut out, line);
+    }
+    out
 }
 
 /// Absent fields cost an agent nothing to read, so null fields are left out.

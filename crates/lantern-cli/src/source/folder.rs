@@ -1,6 +1,8 @@
 //! The folder source: a parallel walk with scoped `.gitignore`, `.lanternignore`, and default excludes.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 
@@ -51,15 +53,17 @@ pub(super) fn inventory(scan: &Scan<'_>) -> Result<Inventory> {
     builder.build_parallel().run(|| {
         let sender = sender.clone();
         let (failure, entries, rule_bytes) = (&failure, &entries, &rule_bytes);
+        let mut dir_cache: DirStatCache = None;
         Box::new(move |result| {
-            let visited = visit(scan, result, &sender, rule_bytes).and_then(|state| {
-                if entries.fetch_add(1, Ordering::Relaxed) >= max_entries {
-                    return Err(Error::failure(format!(
-                        "folder has more than {max_entries} entries"
-                    )));
-                }
-                scan.check_deadline().map(|()| state)
-            });
+            let visited =
+                visit(scan, result, &sender, rule_bytes, &mut dir_cache).and_then(|state| {
+                    if entries.fetch_add(1, Ordering::Relaxed) >= max_entries {
+                        return Err(Error::failure(format!(
+                            "folder has more than {max_entries} entries"
+                        )));
+                    }
+                    scan.check_deadline().map(|()| state)
+                });
             match visited {
                 Ok(state) => state,
                 Err(error) => {
@@ -99,11 +103,14 @@ pub(super) fn inventory(scan: &Scan<'_>) -> Result<Inventory> {
     })
 }
 
+type DirStatCache = Option<(PathBuf, HashMap<OsString, Stat>)>;
+
 fn visit(
     scan: &Scan<'_>,
     result: Result<ignore::DirEntry, ignore::Error>,
     sender: &mpsc::Sender<Found>,
     rule_bytes: &AtomicU64,
+    dir_cache: &mut DirStatCache,
 ) -> Result<WalkState> {
     // Git also skips a directory it cannot list; a root it cannot list fails.
     let entry = match result {
@@ -141,7 +148,7 @@ fn visit(
     if !file_type.is_file() {
         return Ok(WalkState::Continue);
     }
-    let stat = match fsmeta::lstat(entry.path()) {
+    let stat = match stat_entry(entry.path(), dir_cache) {
         Ok(stat) => stat,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Error::temporary(format!(
@@ -155,6 +162,32 @@ fn visit(
         let _ = sender.send(Found::File(relative, stat));
     }
     Ok(WalkState::Continue)
+}
+
+fn stat_entry(path: &Path, dir_cache: &mut DirStatCache) -> std::io::Result<Stat> {
+    #[cfg(windows)]
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let hit = dir_cache.as_ref().is_some_and(|(dir, _)| dir == parent);
+        if !hit {
+            if let Ok(listed) = fsmeta::list_dir(parent) {
+                let mut map = HashMap::with_capacity(listed.len());
+                for (entry_name, stat) in listed {
+                    if let Ok(stat) = stat {
+                        map.insert(OsString::from(entry_name), stat);
+                    }
+                }
+                *dir_cache = Some((parent.to_path_buf(), map));
+            } else {
+                *dir_cache = None;
+            }
+        }
+        if let Some(stat) = dir_cache.as_ref().and_then(|(_, map)| map.get(name).copied()) {
+            return Ok(stat);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = dir_cache;
+    fsmeta::lstat(path)
 }
 
 fn is_permission_denied(error: &ignore::Error) -> bool {

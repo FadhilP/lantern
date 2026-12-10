@@ -3,7 +3,7 @@
 mod folder;
 mod git;
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
@@ -60,7 +60,7 @@ pub(crate) struct Entry {
 
 #[derive(Debug)]
 pub(crate) struct Inventory {
-    pub files: BTreeMap<String, Entry>,
+    pub files: HashMap<String, Entry>,
     /// Hash of every `.lanternignore` file; part of the root's policy.
     pub rules_digest: String,
     pub head: Option<String>,
@@ -72,11 +72,12 @@ impl Inventory {
     pub fn same_as(&self, other: &Self) -> bool {
         self.rules_digest == other.rules_digest
             && self.files.len() == other.files.len()
-            && self.files.iter().zip(&other.files).all(
-                |((path, entry), (other_path, other_entry))| {
-                    path == other_path && entry.stat == other_entry.stat
-                },
-            )
+            && self.files.iter().all(|(path, entry)| {
+                other
+                    .files
+                    .get(path)
+                    .is_some_and(|other_entry| entry.stat == other_entry.stat)
+            })
     }
 }
 
@@ -169,13 +170,14 @@ impl DirRules {
 }
 
 /// Applies the generated rules and the path classification to a stat list.
-fn classify(stats: Vec<(String, Stat)>, rules: &DirRules) -> Result<BTreeMap<String, Entry>> {
+fn classify(stats: Vec<(String, Stat)>, rules: &DirRules) -> Result<HashMap<String, Entry>> {
     let generated = rules.generated()?;
-    Ok(stats
-        .into_iter()
-        .map(|(path, stat)| {
-            let flags = FileFlags::classify(&path, generated.matches_file(&path));
-            (path, Entry { stat, flags })
-        })
-        .collect())
+    let has_generated = !rules.attributes.is_empty();
+    let mut out = HashMap::with_capacity(stats.len());
+    for (path, stat) in stats {
+        let is_gen = has_generated && generated.matches_file(&path);
+        let flags = FileFlags::classify(&path, is_gen);
+        out.insert(path, Entry { stat, flags });
+    }
+    Ok(out)
 }

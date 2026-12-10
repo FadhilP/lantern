@@ -6,8 +6,7 @@
 
 use std::collections::HashMap;
 
-use clap::ValueEnum;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 
 use super::{put_varint, take_varint};
 use crate::error::{Error, Result};
@@ -78,16 +77,27 @@ pub(crate) struct Ref {
     pub enclosing: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlobEdge {
+    pub enclosing: i64,
+    pub name_id: i64,
+    pub line: u32,
+    pub col: u32,
+    pub kind: RefKind,
+}
+
 /// About 16 bytes each, so the writer's buffer stays near 32 MB.
 const FLUSH_NAMES: usize = 2_000_000;
 
-/// Writes the rows of new blobs and buffers their `ref_names` rows: one sorted insert is faster
-/// than a row at a time. Call [`Pending::finish`] before commit, or the buffered rows are lost.
+/// Writes the rows of new blobs and buffers their `ref_names` changes: one sorted batch is
+/// faster than random B-tree updates. Call [`Pending::finish`] before commit, or changes are lost.
 #[derive(Debug, Default)]
 #[must_use = "rows are lost unless `finish` writes them"]
 pub(crate) struct Pending {
     /// Name id, then blob id.
     names: Vec<(i64, i64)>,
+    deletes: Vec<(i64, i64)>,
+    row: Vec<u8>,
 }
 
 impl Pending {
@@ -104,16 +114,16 @@ impl Pending {
         if grouped.groups.is_empty() {
             return Ok(());
         }
-        let mut row = Vec::new();
-        put_varint(&mut row, first_symbol.cast_unsigned());
+        self.row.clear();
+        put_varint(&mut self.row, first_symbol.cast_unsigned());
         for (&name_id, (_, group)) in name_ids.iter().zip(&grouped.groups) {
-            put_varint(&mut row, name_id.cast_unsigned());
-            put_varint(&mut row, group.len() as u64);
-            row.extend_from_slice(group);
+            put_varint(&mut self.row, name_id.cast_unsigned());
+            put_varint(&mut self.row, group.len() as u64);
+            self.row.extend_from_slice(group);
             self.names.push((name_id, blob));
         }
         conn.prepare_cached("INSERT INTO refs (blob_id, count, groups) VALUES (?1, ?2, ?3)")?
-            .execute(params![blob, grouped.count, row])?;
+            .execute(params![blob, grouped.count, self.row.as_slice()])?;
         if self.names.len() >= FLUSH_NAMES {
             self.flush(conn)?;
         }
@@ -121,22 +131,29 @@ impl Pending {
     }
 
     pub(crate) fn delete(&mut self, conn: &Connection, blob: i64) -> Result<()> {
-        // The blob's rows may still be in the buffer.
-        self.flush(conn)?;
-        let stored: Option<Vec<u8>> = conn
-            .prepare_cached("SELECT groups FROM refs WHERE blob_id = ?1")?
-            .query_row([blob], |row| row.get(0))
-            .optional()?;
-        let Some(stored) = stored else {
+        // Pending inserts could belong to `blob`, so flush them before queuing its deletion.
+        if !self.names.is_empty() {
+            self.flush(conn)?;
+        }
+        let mut read = conn.prepare_cached("SELECT groups FROM refs WHERE blob_id = ?1")?;
+        let mut rows = read.query([blob])?;
+        let Some(row) = rows.next()? else {
             return Ok(());
         };
-        let mut name =
-            conn.prepare_cached("DELETE FROM ref_names WHERE name_id = ?1 AND blob_id = ?2")?;
-        for (name_id, _) in split(&stored)?.groups {
-            name.execute(params![name_id, blob])?;
-        }
+        let stored = row
+            .get_ref(0)?
+            .as_blob()
+            .map_err(|_| Error::failure("corrupt refs row; run `lantern index --rebuild`"))?;
+        for_each_group(stored, |_, name_id, _| {
+            self.deletes.push((name_id, blob));
+            Ok(())
+        })?;
+        drop(rows);
         conn.prepare_cached("DELETE FROM refs WHERE blob_id = ?1")?
             .execute([blob])?;
+        if self.deletes.len() >= FLUSH_NAMES {
+            self.flush(conn)?;
+        }
         Ok(())
     }
 
@@ -145,11 +162,22 @@ impl Pending {
     }
 
     fn flush(&mut self, conn: &Connection) -> Result<()> {
-        self.names.sort_unstable();
-        let mut name =
-            conn.prepare_cached("INSERT INTO ref_names (name_id, blob_id) VALUES (?1, ?2)")?;
-        for (name_id, blob) in self.names.drain(..) {
-            name.execute(params![name_id, blob])?;
+        if !self.deletes.is_empty() {
+            self.deletes.sort_unstable();
+            let mut delete = conn.prepare_cached(
+                "DELETE FROM ref_names WHERE name_id = ?1 AND blob_id = ?2",
+            )?;
+            for (name_id, blob) in self.deletes.drain(..) {
+                delete.execute(params![name_id, blob])?;
+            }
+        }
+        if !self.names.is_empty() {
+            self.names.sort_unstable();
+            let mut name = conn
+                .prepare_cached("INSERT INTO ref_names (name_id, blob_id) VALUES (?1, ?2)")?;
+            for (name_id, blob) in self.names.drain(..) {
+                name.execute(params![name_id, blob])?;
+            }
         }
         Ok(())
     }
@@ -157,63 +185,98 @@ impl Pending {
 
 /// The references to one name in a stored row, in position order.
 pub(crate) fn of_name(row: &[u8], name_id: i64) -> Result<Vec<Ref>> {
-    let row = split(row)?;
-    match row.groups.iter().find(|&&(id, _)| id == name_id) {
-        Some(&(_, group)) => decode(group, row.first_symbol),
-        None => Ok(Vec::new()),
-    }
+    decode_name(row, name_id, false)
 }
 
-/// Every reference of a blob with its name id, in no order.
-pub(crate) fn of_blob(conn: &Connection, blob: i64) -> Result<Vec<(i64, Ref)>> {
-    let stored: Option<Vec<u8>> = conn
-        .prepare_cached("SELECT groups FROM refs WHERE blob_id = ?1")?
-        .query_row([blob], |row| row.get(0))
-        .optional()?;
-    let mut refs = Vec::new();
-    if let Some(stored) = stored {
-        let row = split(&stored)?;
-        for (name_id, group) in row.groups {
-            let decoded = decode(group, row.first_symbol)?;
-            refs.extend(decoded.into_iter().map(|reference| (name_id, reference)));
-        }
-    }
-    Ok(refs)
+/// Calls and value uses of one name in a stored row, in position order.
+pub(crate) fn decode_name_edges(row: &[u8], name_id: i64) -> Result<Vec<Ref>> {
+    decode_name(row, name_id, true)
+}
+
+/// Enclosed calls and value uses of a stored row, sorted by `(enclosing, line, col)`.
+pub(crate) fn decode_blob_edges(stored: &[u8]) -> Result<Vec<BlobEdge>> {
+    let mut edges = Vec::new();
+    for_each_group(stored, |first_symbol, name_id, group| {
+        decode_into(group, first_symbol, true, |reference| {
+            if let Some(enclosing) = reference.enclosing {
+                edges.push(BlobEdge {
+                    enclosing,
+                    name_id,
+                    line: reference.line,
+                    col: reference.col,
+                    kind: reference.kind,
+                });
+            }
+        })
+    })?;
+    edges.sort_by_key(|edge| (edge.enclosing, edge.line, edge.col));
+    Ok(edges)
 }
 
 fn corrupt() -> Error {
     Error::failure("corrupt refs row; run `lantern index --rebuild`")
 }
 
-/// A stored row, split into its parts.
-struct Row<'row> {
-    first_symbol: i64,
-    /// Each name id with its group.
-    groups: Vec<(i64, &'row [u8])>,
-}
-
-fn split(row: &[u8]) -> Result<Row<'_>> {
+fn for_each_group<'row>(
+    row: &'row [u8],
+    mut visit: impl FnMut(i64, i64, &'row [u8]) -> Result<()>,
+) -> Result<()> {
     let mut at = 0;
-    let first_symbol = take_varint(row, &mut at).ok_or_else(corrupt)?;
-    let mut groups = Vec::new();
+    let first_symbol = take_varint(row, &mut at).ok_or_else(corrupt)?.cast_signed();
     while at < row.len() {
-        let name_id = take_varint(row, &mut at).ok_or_else(corrupt)?;
+        let name_id = take_varint(row, &mut at).ok_or_else(corrupt)?.cast_signed();
         let len = take_varint(row, &mut at).ok_or_else(corrupt)?;
         let end = usize::try_from(len)
             .ok()
             .and_then(|len| at.checked_add(len))
             .ok_or_else(corrupt)?;
-        groups.push((name_id.cast_signed(), row.get(at..end).ok_or_else(corrupt)?));
+        let group = row.get(at..end).ok_or_else(corrupt)?;
+        visit(first_symbol, name_id, group)?;
         at = end;
     }
-    Ok(Row {
-        first_symbol: first_symbol.cast_signed(),
-        groups,
-    })
+    Ok(())
 }
 
-fn decode(group: &[u8], first_symbol: i64) -> Result<Vec<Ref>> {
-    let mut refs = Vec::new();
+fn decode_name(row: &[u8], name_id: i64, edges_only: bool) -> Result<Vec<Ref>> {
+    let mut at = 0;
+    let first_symbol = take_varint(row, &mut at).ok_or_else(corrupt)?.cast_signed();
+    while at < row.len() {
+        let id = take_varint(row, &mut at).ok_or_else(corrupt)?.cast_signed();
+        let len = take_varint(row, &mut at).ok_or_else(corrupt)?;
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|len| at.checked_add(len))
+            .ok_or_else(corrupt)?;
+        let group = row.get(at..end).ok_or_else(corrupt)?;
+        if id == name_id {
+            let mut refs = Vec::new();
+            decode_into(group, first_symbol, edges_only, |reference| {
+                refs.push(reference);
+            })?;
+            return Ok(refs);
+        }
+        at = end;
+    }
+    Ok(Vec::new())
+}
+
+fn ref_kind(bits: u64) -> Result<RefKind> {
+    match bits {
+        0 => Ok(RefKind::Call),
+        1 => Ok(RefKind::Type),
+        2 => Ok(RefKind::Import),
+        3 => Ok(RefKind::Implementation),
+        4 => Ok(RefKind::Value),
+        _ => Err(corrupt()),
+    }
+}
+
+fn decode_into(
+    group: &[u8],
+    first_symbol: i64,
+    edges_only: bool,
+    mut push: impl FnMut(Ref),
+) -> Result<()> {
     let mut at = 0;
     let mut line = 0u32;
     while at < group.len() {
@@ -224,11 +287,11 @@ fn decode(group: &[u8], first_symbol: i64) -> Result<Vec<Ref>> {
             .ok()
             .and_then(|delta| line.checked_add(delta))
             .ok_or_else(corrupt)?;
-        let kind = RefKind::value_variants()
-            .iter()
-            .copied()
-            .find(|&kind| kind as u64 == tail & ((1 << KIND_BITS) - 1))
-            .ok_or_else(corrupt)?;
+        let kind = ref_kind(tail & ((1 << KIND_BITS) - 1))?;
+        let col = u32::try_from(col).map_err(|_| corrupt())?;
+        if edges_only && !matches!(kind, RefKind::Call | RefKind::Value) {
+            continue;
+        }
         let enclosing = match tail >> KIND_BITS {
             0 => None,
             place => Some(
@@ -238,18 +301,20 @@ fn decode(group: &[u8], first_symbol: i64) -> Result<Vec<Ref>> {
                     .ok_or_else(corrupt)?,
             ),
         };
-        refs.push(Ref {
+        push(Ref {
             line,
-            col: u32::try_from(col).map_err(|_| corrupt())?,
+            col,
             kind,
             enclosing,
         });
     }
-    Ok(refs)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::ValueEnum;
+
     use super::*;
 
     fn reference(name: &str, kind: RefKind, line: u32, enclosing: Option<usize>) -> Reference {
@@ -299,19 +364,28 @@ mod tests {
             })
             .collect();
         assert_eq!(of_name(&stored, 5).expect("decode"), expected);
-        let all = of_blob(&conn, 9).expect("decode");
-        assert_eq!(all.len(), kinds + 1);
+        let name_edges = decode_name_edges(&stored, 5).expect("decode_name_edges");
         assert_eq!(
-            all[kinds],
-            (
-                6,
-                Ref {
-                    line: 7,
-                    col: 9,
-                    kind: RefKind::Call,
-                    enclosing: None
-                }
-            )
+            name_edges,
+            expected
+                .iter()
+                .copied()
+                .filter(|r| matches!(r.kind, RefKind::Call | RefKind::Value))
+                .collect::<Vec<_>>()
+        );
+        let blob_edges = decode_blob_edges(&stored).expect("decode_blob_edges");
+        assert_eq!(
+            blob_edges,
+            name_edges
+                .iter()
+                .map(|r| BlobEdge {
+                    enclosing: r.enclosing.expect("enclosing"),
+                    name_id: 5,
+                    line: r.line,
+                    col: r.col,
+                    kind: r.kind,
+                })
+                .collect::<Vec<_>>()
         );
 
         pending.delete(&conn, 9).expect("delete");

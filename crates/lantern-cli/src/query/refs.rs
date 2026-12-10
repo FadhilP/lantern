@@ -1,14 +1,14 @@
 //! `refs`: who uses X? Name-based: unrelated definitions with one name share references.
 
-use std::collections::HashMap;
-
-use rusqlite::OptionalExtension;
+use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde::Serialize;
 
-use super::{Opened, Page, PageRequest, PathFilter, line_at, validate_limit, validate_text};
+use super::{
+    BATCH_SIZE, IntMap, Opened, Page, PageRequest, PathFilter, batch_bucket, col_blob, col_str,
+    dedup_i64, in_sql, line_at, padded_ids, validate_limit, validate_text,
+};
 use crate::error::Result;
 use crate::extract::{RefKind, SymbolKind, truncate_chars};
-use crate::language::FileFlags;
 use crate::store::{refs, shard};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,49 +54,89 @@ pub(crate) fn run(
     let description = format!("refs:{query:?}:{}", opened.scope);
     let needed = opened.needed(&description, request)?;
 
-    let mut statement = opened.conn.prepare_cached(
-        "SELECT f.path, f.flags, r.blob_id, n.id, r.groups
-         FROM names n JOIN ref_names rn ON rn.name_id = n.id
-         JOIN refs r ON r.blob_id = rn.blob_id
-         JOIN files f ON f.blob_id = rn.blob_id
-         WHERE n.name = ?1",
+    let name_id: Option<i64> = opened
+        .conn
+        .prepare_cached("SELECT id FROM names WHERE name COLLATE NOCASE = ?1 AND name = ?1")?
+        .query_row([query.name.trim()], |row| row.get(0))
+        .optional()?;
+    let Some(name_id) = name_id else {
+        return opened.page(&description, request, &filter, Vec::new());
+    };
+
+    let mut file_stmt = opened.conn.prepare_cached(
+        "SELECT f.path, rn.blob_id
+         FROM ref_names rn
+         JOIN files f ON f.blob_id = rn.blob_id AND (?2 OR f.flags & 1 = 0)
+         WHERE rn.name_id = ?1",
     )?;
-    let mut found = statement.query([query.name.trim()])?;
-    let mut rows = Vec::new();
-    while let Some(row) = found.next()? {
-        let path: String = row.get(0)?;
-        let generated = FileFlags(row.get(1)?).is_generated() && !query.include_generated;
-        if generated || !opened.accept(&path, &filter) {
-            continue;
-        }
-        let blob_id = row.get(2)?;
-        let groups: Vec<u8> = row.get(4)?;
-        for reference in refs::of_name(&groups, row.get(3)?)? {
-            if !query.kind.is_empty() && !query.kind.contains(&reference.kind) {
-                continue;
-            }
-            rows.push(Row {
-                blob_id,
-                enclosing: reference.enclosing,
-                hit: RefHit {
-                    path: path.clone(),
-                    line: reference.line,
-                    column: reference.col,
-                    kind: reference.kind,
-                    text: String::new(),
-                    enclosing: None,
-                },
-            });
+    let mut file_rows = file_stmt.query(params![name_id, query.include_generated])?;
+    let mut files: Vec<(String, i64)> = Vec::new();
+    while let Some(row) = file_rows.next()? {
+        let path = col_str(row, 0)?;
+        if opened.accept(path, &filter) {
+            files.push((path.to_owned(), row.get(1)?));
         }
     }
-    drop(found);
-    rows.sort_by(|a, b| {
-        (&a.hit.path, a.hit.line, a.hit.column).cmp(&(&b.hit.path, b.hit.line, b.hit.column))
-    });
-    rows.truncate(needed.rows);
+    drop(file_rows);
+    drop(file_stmt);
+    // Paths are unique and `refs::of_name` is already in `(line, col)` order, so reading
+    // files in path order produces final order and stops at `needed.rows`.
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let mut rows: Vec<Row> = Vec::new();
+    let mut offset = 0;
+    while offset < files.len() && rows.len() < needed.rows {
+        let remaining = needed.rows - rows.len();
+        let batch_end = (offset + remaining.clamp(1, BATCH_SIZE)).min(files.len());
+        let batch = &files[offset..batch_end];
+        let mut blob_ids: Vec<i64> = batch.iter().map(|&(_, blob_id)| blob_id).collect();
+        dedup_i64(&mut blob_ids);
+        let mut decoded: IntMap<i64, Vec<refs::Ref>> = IntMap::default();
+        for chunk in blob_ids.chunks(BATCH_SIZE) {
+            let bucket = batch_bucket(chunk.len());
+            let sql = in_sql("SELECT blob_id, groups FROM refs WHERE blob_id IN (", bucket, ")");
+            let mut stmt = opened.conn.prepare_cached(&sql)?;
+            let mut groups = stmt.query(params_from_iter(padded_ids(chunk, bucket)))?;
+            while let Some(row) = groups.next()? {
+                let blob_id: i64 = row.get(0)?;
+                let found = refs::of_name(col_blob(row, 1)?, name_id)?;
+                decoded.insert(blob_id, found);
+            }
+        }
+        for (path, blob_id) in batch {
+            let Some(in_blob) = decoded.get(blob_id) else {
+                continue;
+            };
+            for reference in in_blob {
+                if !query.kind.is_empty() && !query.kind.contains(&reference.kind) {
+                    continue;
+                }
+                rows.push(Row {
+                    blob_id: *blob_id,
+                    enclosing: reference.enclosing,
+                    hit: RefHit {
+                        path: path.clone(),
+                        line: reference.line,
+                        column: reference.col,
+                        kind: reference.kind,
+                        text: String::new(),
+                        enclosing: None,
+                    },
+                });
+                if rows.len() == needed.rows {
+                    break;
+                }
+            }
+            if rows.len() == needed.rows {
+                break;
+            }
+        }
+        offset = batch_end;
+    }
 
     // Only the page's own rows are shown; the rest need no text and no enclosing definition.
-    let mut positions_of: HashMap<i64, Vec<usize>> = HashMap::new();
+    let mut positions_of: IntMap<i64, Vec<usize>> = IntMap::default();
+    let mut enclosing_ids: Vec<i64> = Vec::new();
     let shown = rows
         .iter()
         .enumerate()
@@ -104,29 +144,56 @@ pub(crate) fn run(
         .take(request.limit);
     for (position, row) in shown {
         positions_of.entry(row.blob_id).or_default().push(position);
+        if let Some(symbol) = row.enclosing {
+            enclosing_ids.push(symbol);
+        }
     }
-    let mut enclosing = opened.conn.prepare_cached(
-        "SELECT n.name, s.container, s.kind FROM symbols s JOIN names n ON n.id = s.name_id
-         WHERE s.id = ?1",
-    )?;
-    for (blob_id, positions) in positions_of {
-        let text = shard::blob_text(&opened.conn, blob_id)?;
-        let lines: Vec<&str> = text.lines().collect();
-        for position in positions {
-            let row = &mut rows[position];
-            row.hit.text = truncate_chars(line_at(&lines, row.hit.line).trim(), request.line_chars);
-            let Some(symbol) = row.enclosing else {
+    dedup_i64(&mut enclosing_ids);
+
+    let mut enclosing_map: IntMap<i64, Enclosing> = IntMap::default();
+    for chunk in enclosing_ids.chunks(BATCH_SIZE) {
+        let bucket = batch_bucket(chunk.len());
+        let sql = in_sql(
+            "SELECT s.id, n.name, s.container, s.kind \
+             FROM symbols s JOIN names n ON n.id = s.name_id WHERE s.id IN (",
+            bucket,
+            ")",
+        );
+        let mut stmt = opened.conn.prepare_cached(&sql)?;
+        let mut found = stmt.query(params_from_iter(padded_ids(chunk, bucket)))?;
+        while let Some(row) = found.next()? {
+            enclosing_map.insert(
+                row.get(0)?,
+                Enclosing {
+                    name: row.get(1)?,
+                    container: row.get(2)?,
+                    kind: row.get(3)?,
+                },
+            );
+        }
+    }
+
+    let blob_ids: Vec<i64> = positions_of.keys().copied().collect();
+    for chunk in blob_ids.chunks(BATCH_SIZE) {
+        let bucket = batch_bucket(chunk.len());
+        let sql = in_sql("SELECT id, content FROM blobs WHERE id IN (", bucket, ")");
+        let mut stmt = opened.conn.prepare_cached(&sql)?;
+        let mut blobs = stmt.query(params_from_iter(padded_ids(chunk, bucket)))?;
+        while let Some(row) = blobs.next()? {
+            let blob_id: i64 = row.get(0)?;
+            let Some(positions) = positions_of.get(&blob_id) else {
                 continue;
             };
-            row.hit.enclosing = enclosing
-                .query_row([symbol], |found| {
-                    Ok(Enclosing {
-                        name: found.get(0)?,
-                        container: found.get(1)?,
-                        kind: found.get(2)?,
-                    })
-                })
-                .optional()?;
+            let text = shard::decompress(col_blob(row, 1)?)?;
+            let lines: Vec<&str> = text.lines().collect();
+            for &position in positions {
+                let row = &mut rows[position];
+                row.hit.text =
+                    truncate_chars(line_at(&lines, row.hit.line).trim(), request.line_chars);
+                if let Some(symbol) = row.enclosing {
+                    row.hit.enclosing = enclosing_map.get(&symbol).cloned();
+                }
+            }
         }
     }
     opened.page(

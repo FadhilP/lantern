@@ -63,47 +63,47 @@ Large results come in pages. A first line `-- more: --cursor <value>` (or `next_
 
 ## Compared with grep and ripgrep
 
-Measured on [microsoft/vscode](https://github.com/microsoft/vscode) at `819bb82` (21,014 indexed files, a 394 MB working tree): Windows 11, Intel i7-12700 (20 threads), 32 GB RAM, SSD, ripgrep 14.1.0, and GNU grep 3.0 from Git for Windows. Each time is the median of 5 runs with a warm file cache. Lantern times include the refresh that every query runs first; the time in parentheses is with `--stale-ok`, which skips it.
+Measured on [microsoft/vscode](https://github.com/microsoft/vscode) at `819bb82` (21,015 indexed files, a 360 MB working tree): Windows 11, Intel i7-12700 (20 threads), 32 GB RAM, NVMe SSD (NTFS), ripgrep 14.1.0, and GNU grep 3.0 from Git for Windows. Each time is the median of 5 runs with a warm file cache. Lantern times include the refresh that every query runs first; the time in parentheses is with `--stale-ok`, which skips it.
 
 ### Where is `TextModel` defined?
 
 | Command | Time | Output |
 |---|--:|---|
-| `lantern symbols TextModel` | 176 ms (14 ms) | 1.5 KB: the 11 exact definitions, and a count of the 169 looser matches that `--fuzzy` adds |
-| `rg -n -w TextModel` | 847 ms | 1.48 MB: all 476 lines that use the name |
-| `rg -n -w -M 500 TextModel` | 853 ms | 70 KB, 476 lines |
-| `rg -n -w "class TextModel"` | 833 ms | 0.2 KB, 3 lines |
-| `grep -rn -w TextModel .` | 3,451 ms | 1.48 MB, 476 lines |
+| `lantern symbols TextModel` | 143 ms (18 ms) | 1.4 KB: the 11 exact definitions, and a count of the 169 looser matches that `--fuzzy` adds |
+| `rg -n -w TextModel` | 1,084 ms | 1.48 MB: all 476 lines that use the name |
+| `rg -n -w -M 500 TextModel` | 1,191 ms | 70 KB, 476 lines |
+| `rg -n -w "class TextModel"` | 1,190 ms | 0.2 KB, 3 lines |
+| `grep -rn -w TextModel .` | 4,335 ms | 1.48 MB, 476 lines |
 
 ### Every line with `onDidChangeContent` (478 matches in 198 files)
 
 | Command | Time | Output |
 |---|--:|---|
-| `lantern code onDidChangeContent --limit 10000 --per-file 1000` | 230 ms (66 ms) | 65 KB, with the definition around each group of matches |
-| `rg -n -i onDidChangeContent` | 830 ms | 606 KB |
-| `rg -n -i -M 500 onDidChangeContent` | 841 ms | 69 KB |
-| `grep -rn -i onDidChangeContent .` | 3,676 ms | 607 KB |
+| `lantern code onDidChangeContent --limit 10000 --per-file 1000` | 222 ms (93 ms) | 65 KB, with the definition around each group of matches |
+| `rg -n -i onDidChangeContent` | 952 ms | 606 KB |
+| `rg -n -i -M 500 onDidChangeContent` | 949 ms | 69 KB |
+| `grep -rn -i onDidChangeContent .` | 4,874 ms | 607 KB |
 
 ### Who calls `getWordAtPosition`? (70 calls)
 
 | Command | Time | Output |
 |---|--:|---|
-| `lantern refs getWordAtPosition` | 171 ms (12 ms) | 5.5 KB: the first page of 30 calls, each with its calling function |
-| `rg -n -w getWordAtPosition` | 837 ms | 52 KB: 80 lines of calls, definitions, and comments |
+| `lantern refs getWordAtPosition` | 144 ms (23 ms) | 5.5 KB: the first page of 30 calls, each with its calling function |
+| `rg -n -w getWordAtPosition` | 1,084 ms | 52 KB: 80 lines of calls, definitions, and comments |
 
 ### What is in `textModel.ts` (2,745 lines)?
 
 | Command | Time | Output |
 |---|--:|---|
-| `lantern outline src/vs/editor/common/model/textModel.ts` | 170 ms (10 ms) | 8.6 KB: all 237 definitions, nested |
-| `cat src/vs/editor/common/model/textModel.ts` | 10 ms | 112 KB |
+| `lantern outline src/vs/editor/common/model/textModel.ts` | 141 ms (12 ms) | 8.6 KB: all 237 definitions, nested |
+| `cat src/vs/editor/common/model/textModel.ts` | 18 ms | 112 KB |
 
 ### What the numbers show
 
 - **Output size.** Lantern prints less because it pages results, cuts lines at 200 characters (500 in JSON), and answers with definitions instead of every line that contains the name. One test fixture in vscode has a 1.4 MB line, so plain `rg` and `grep` print megabytes for a common name. `rg -M 500` removes most of that gap for text search.
-- **Speed.** With the refresh, each query here was about 4 times faster than `rg`; the refresh takes most of that time. With `--stale-ok`, queries take 10–66 ms.
+- **Speed.** With the refresh, each query here was 4 to 8 times faster than `rg`; the refresh takes most of that time. With `--stale-ok`, queries take 12–93 ms.
 - **When `rg` is better.** A precise pattern such as `rg -w "class TextModel"` prints less than `symbols`, if you know the syntax of the language. Reading a whole file with `cat` is faster than `outline`, but it prints 13 times more.
-- **Costs.** The first query builds the index: 15 s for vscode. The index takes 266 MB of disk, about 67% of the working tree. A query after you change one file takes about 0.5 s, because it parses and stores that file again.
+- **Costs.** The first query builds the index: 9 s for vscode. The index takes 238 MB of disk, about 66% of the working tree. A query after you change one file takes about 0.4 s, because it parses and stores that file again.
 
 ## Use with agents
 

@@ -1,23 +1,27 @@
 //! `code`: where does this text or pattern occur? Trigrams only filter; the real matcher decides.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use clap::ValueEnum;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use regex_syntax::hir::{Class, Hir, HirKind};
+use rusqlite::params_from_iter;
 use serde::Serialize;
 
 use super::refs::Enclosing;
 use super::{
-    Needed, Opened, Page, PageRequest, PathFilter, language_names, validate_limit, validate_text,
+    BATCH_SIZE, IntMap, IntSet, Needed, Opened, Page, PageRequest, PathFilter, batch_bucket,
+    col_blob, col_str, dedup_i64, in_sql, language_names, padded_ids, validate_limit,
+    validate_text,
 };
 use crate::error::{Error, Result};
 use crate::extract::truncate_chars;
 use crate::language::FileFlags;
 use crate::limits::{MAX_CONTEXT, MAX_PER_FILE};
 use crate::store::{shard, trigram};
+use crate::trace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum)]
 pub enum CodeSort {
@@ -274,12 +278,15 @@ impl Search<'_> {
             CodeSort::Relevance => need.literals(),
             CodeSort::Path => Vec::new(),
         };
-        let candidates = candidates(opened, query, &need, &scored, self.filter, self.languages)?;
+        let candidates = trace::time("candidates", || {
+            candidates(opened, query, &need, &scored, self.filter, self.languages)
+        })?;
 
         // A verified file is final once no unverified candidate can rank before it.
-        let mut verified: HashMap<i64, Option<FileMatches>> = HashMap::new();
+        let mut verified: IntMap<i64, Option<FileMatches>> = IntMap::default();
         let mut ready: Vec<(Rank, i64, FileMatches)> = Vec::new();
         let mut hits: Vec<(i64, CodeHit)> = Vec::new();
+        let fast_lines = !regex || (!pattern.contains("\\A") && !pattern.contains("\\z"));
         let mut next = 0;
         while hits.len() < needed.rows {
             let best = (0..ready.len()).min_by(|&a, &b| ready[a].0.order(&ready[b].0));
@@ -309,8 +316,16 @@ impl Search<'_> {
                 .max(needed.rows - hits.len())
                 .min(MAX_VERIFY_BATCH);
             let batch = &candidates[next..(next + size).min(candidates.len())];
+            let _verify = trace::span("verify batch");
             verify(opened, batch, &mut verified, |text| {
-                let mut found = find(text, &matcher, query.per_file, context, request.line_chars)?;
+                let mut found = find(
+                    text,
+                    &matcher,
+                    query.per_file,
+                    context,
+                    request.line_chars,
+                    fast_lines,
+                )?;
                 if !scored.is_empty() {
                     let text = trigram::folded(text);
                     found.score = score(
@@ -332,39 +347,71 @@ impl Search<'_> {
             }
             next += batch.len();
         }
-        for (blob_id, hit) in hits.iter_mut().skip(needed.offset).take(request.limit) {
-            name_enclosing(opened, *blob_id, &mut hit.matches)?;
-        }
+        trace::time("enclosing", || {
+            name_enclosing_batch(
+                opened,
+                hits.iter_mut().skip(needed.offset).take(request.limit),
+            )
+        })?;
         Ok(hits.into_iter().map(|(_, hit)| hit).collect())
     }
 }
 
 /// A definition's decorators and doc comments count as inside it.
-fn name_enclosing(opened: &Opened, blob_id: i64, matches: &mut [LineMatch]) -> Result<()> {
-    if matches.is_empty() {
+fn name_enclosing_batch<'hit>(
+    opened: &Opened,
+    shown: impl Iterator<Item = &'hit mut (i64, CodeHit)>,
+) -> Result<()> {
+    let mut by_blob: IntMap<i64, Vec<&mut LineMatch>> = IntMap::default();
+    for (blob_id, hit) in shown {
+        if hit.matches.is_empty() {
+            continue;
+        }
+        by_blob
+            .entry(*blob_id)
+            .or_default()
+            .extend(hit.matches.iter_mut());
+    }
+    if by_blob.is_empty() {
         return Ok(());
     }
-    let mut statement = opened.conn.prepare_cached(
-        "SELECT n.name, s.container, s.kind, s.start_line, s.end_line
-         FROM symbols s JOIN names n ON n.id = s.name_id WHERE s.blob_id = ?1",
-    )?;
-    let symbols: Vec<(Enclosing, i64, i64)> = statement
-        .query_map([blob_id], |row| {
+    let blob_ids: Vec<i64> = by_blob.keys().copied().collect();
+    let mut symbols_of: IntMap<i64, Vec<(Enclosing, i64, i64)>> = IntMap::default();
+    for chunk in blob_ids.chunks(BATCH_SIZE) {
+        let bucket = batch_bucket(chunk.len());
+        let sql = in_sql(
+            "SELECT s.blob_id, n.name, s.container, s.kind, s.start_line, s.end_line \
+             FROM symbols s JOIN names n ON n.id = s.name_id WHERE s.blob_id IN (",
+            bucket,
+            ")",
+        );
+        let mut statement = opened.conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params_from_iter(padded_ids(chunk, bucket)))?;
+        while let Some(row) = rows.next()? {
+            let blob_id: i64 = row.get(0)?;
             let enclosing = Enclosing {
-                name: row.get(0)?,
-                container: row.get(1)?,
-                kind: row.get(2)?,
+                name: row.get(1)?,
+                container: row.get(2)?,
+                kind: row.get(3)?,
             };
-            Ok((enclosing, row.get(3)?, row.get(4)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    for found in matches {
-        let line = i64::try_from(found.line).unwrap_or(i64::MAX);
-        found.enclosing = symbols
-            .iter()
-            .filter(|(_, start, end)| (*start..=*end).contains(&line))
-            .max_by_key(|&&(_, start, end)| (start, Reverse(end)))
-            .map(|(enclosing, _, _)| enclosing.clone());
+            symbols_of
+                .entry(blob_id)
+                .or_default()
+                .push((enclosing, row.get(4)?, row.get(5)?));
+        }
+    }
+    for (blob_id, matches) in by_blob {
+        let Some(symbols) = symbols_of.get(&blob_id) else {
+            continue;
+        };
+        for found in matches {
+            let line = i64::try_from(found.line).unwrap_or(i64::MAX);
+            found.enclosing = symbols
+                .iter()
+                .filter(|(_, start, end)| (*start..=*end).contains(&line))
+                .max_by_key(|&&(_, start, end)| (start, Reverse(end)))
+                .map(|(enclosing, _, _)| enclosing.clone());
+        }
     }
     Ok(())
 }
@@ -372,24 +419,32 @@ fn name_enclosing(opened: &Opened, blob_id: i64, matches: &mut [LineMatch]) -> R
 fn verify<F>(
     opened: &Opened,
     batch: &[Candidate],
-    verified: &mut HashMap<i64, Option<FileMatches>>,
+    verified: &mut IntMap<i64, Option<FileMatches>>,
     check: F,
 ) -> Result<()>
 where
     F: Fn(&str) -> Option<FileMatches> + Sync,
 {
-    let mut pending: Vec<(i64, Vec<u8>)> = Vec::new();
-    let mut queued = HashSet::new();
+    let mut needed_blobs: Vec<i64> = Vec::new();
     for candidate in batch {
         let blob_id = candidate.blob_id;
-        if verified.contains_key(&blob_id) || !queued.insert(blob_id) {
-            continue;
+        if !verified.contains_key(&blob_id) {
+            needed_blobs.push(blob_id);
         }
-        let compressed: Vec<u8> = opened
-            .conn
-            .prepare_cached("SELECT content FROM blobs WHERE id = ?1")?
-            .query_row([blob_id], |row| row.get(0))?;
-        pending.push((blob_id, compressed));
+    }
+    dedup_i64(&mut needed_blobs);
+    if needed_blobs.is_empty() {
+        return Ok(());
+    }
+    let mut pending: Vec<(i64, Vec<u8>)> = Vec::with_capacity(needed_blobs.len());
+    for chunk in needed_blobs.chunks(BATCH_SIZE) {
+        let bucket = batch_bucket(chunk.len());
+        let sql = in_sql("SELECT id, content FROM blobs WHERE id IN (", bucket, ")");
+        let mut statement = opened.conn.prepare_cached(&sql)?;
+        let mut rows = statement.query(params_from_iter(padded_ids(chunk, bucket)))?;
+        while let Some(row) = rows.next()? {
+            pending.push((row.get(0)?, col_blob(row, 1)?.to_vec()));
+        }
     }
     let checked: Vec<(i64, Option<FileMatches>)> = pending
         .into_par_iter()
@@ -407,7 +462,7 @@ fn candidates(
     filter: &PathFilter,
     languages: Option<&[&str]>,
 ) -> Result<Vec<Candidate>> {
-    let mut bounds: HashMap<&str, HashMap<i64, u32>> = HashMap::new();
+    let mut bounds: HashMap<&str, IntMap<i64, u32>> = HashMap::new();
     for literal in need.literals_ref() {
         bounds.insert(literal, trigram::candidates(&opened.conn, literal)?);
     }
@@ -416,13 +471,7 @@ fn candidates(
         .map(|names| language_blobs(opened, names))
         .transpose()?;
     let mut candidates = Vec::new();
-    for (path, flags, blob_id) in file_rows(opened, blobs.as_ref())? {
-        let other_language = allowed
-            .as_ref()
-            .is_some_and(|allowed| !allowed.contains(&blob_id));
-        if other_language || !opened.accept(&path, filter) {
-            continue;
-        }
+    for (path, flags, blob_id) in file_rows(opened, blobs.as_ref(), allowed.as_ref(), filter)? {
         let best = score(scored.iter().map(|literal| {
             bounds
                 .get(literal.as_str())
@@ -448,11 +497,11 @@ fn candidates(
 
 type FileRow = (String, u8, i64);
 
-fn language_blobs(opened: &Opened, names: &[&str]) -> Result<HashSet<i64>> {
+fn language_blobs(opened: &Opened, names: &[&str]) -> Result<IntSet<i64>> {
     let mut statement = opened
         .conn
         .prepare_cached("SELECT id FROM blobs WHERE language = ?1")?;
-    let mut ids = HashSet::new();
+    let mut ids = IntSet::default();
     for name in names {
         for id in statement.query_map([name], |row| row.get(0))? {
             ids.insert(id?);
@@ -462,17 +511,34 @@ fn language_blobs(opened: &Opened, names: &[&str]) -> Result<HashSet<i64>> {
 }
 
 /// `None` means every text file.
-fn file_rows(opened: &Opened, blobs: Option<&HashSet<i64>>) -> Result<Vec<FileRow>> {
+fn file_rows(
+    opened: &Opened,
+    blobs: Option<&IntSet<i64>>,
+    allowed: Option<&IntSet<i64>>,
+    filter: &PathFilter,
+) -> Result<Vec<FileRow>> {
     let mut files: Vec<FileRow> = Vec::new();
     if let Some(blobs) = blobs.filter(|blobs| blobs.len() <= FILE_LOOKUPS) {
-        let mut statement = opened
-            .conn
-            .prepare_cached("SELECT path, flags FROM files WHERE blob_id = ?1")?;
-        for &blob_id in blobs {
-            for row in
-                statement.query_map([blob_id], |row| Ok((row.get(0)?, row.get(1)?, blob_id)))?
-            {
-                files.push(row?);
+        let mut ids: Vec<i64> = blobs
+            .iter()
+            .copied()
+            .filter(|id| allowed.is_none_or(|allowed| allowed.contains(id)))
+            .collect();
+        ids.sort_unstable();
+        for chunk in ids.chunks(BATCH_SIZE) {
+            let bucket = batch_bucket(chunk.len());
+            let sql = in_sql(
+                "SELECT blob_id, path, flags FROM files WHERE blob_id IN (",
+                bucket,
+                ")",
+            );
+            let mut statement = opened.conn.prepare_cached(&sql)?;
+            let mut rows = statement.query(params_from_iter(padded_ids(chunk, bucket)))?;
+            while let Some(row) = rows.next()? {
+                let path = col_str(row, 1)?;
+                if opened.accept(path, filter) {
+                    files.push((path.to_owned(), row.get(2)?, row.get(0)?));
+                }
             }
         }
     } else {
@@ -482,8 +548,14 @@ fn file_rows(opened: &Opened, blobs: Option<&HashSet<i64>>) -> Result<Vec<FileRo
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let blob_id: i64 = row.get(0)?;
-            if blobs.is_none_or(|blobs| blobs.contains(&blob_id)) {
-                files.push((row.get(1)?, row.get(2)?, blob_id));
+            if blobs.is_some_and(|blobs| !blobs.contains(&blob_id))
+                || allowed.is_some_and(|allowed| !allowed.contains(&blob_id))
+            {
+                continue;
+            }
+            let path = col_str(row, 1)?;
+            if opened.accept(path, filter) {
+                files.push((path.to_owned(), row.get(2)?, blob_id));
             }
         }
     }
@@ -521,7 +593,11 @@ fn find(
     per_file: usize,
     context: usize,
     line_chars: usize,
+    fast_lines: bool,
 ) -> Option<FileMatches> {
+    if fast_lines && context == 0 {
+        return find_no_context(text, matcher, per_file, line_chars);
+    }
     if !matcher.is_match(text) {
         return None;
     }
@@ -558,6 +634,71 @@ fn find(
             enclosing: None,
         });
         shown_until = after_end;
+    }
+    (count > 0).then_some(FileMatches {
+        match_count: count,
+        matches,
+        score: 0.0,
+    })
+}
+
+fn find_no_context(
+    text: &str,
+    matcher: &Regex,
+    per_file: usize,
+    line_chars: usize,
+) -> Option<FileMatches> {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut matches: Vec<LineMatch> = Vec::new();
+    let mut pos = 0;
+    let mut line_num = 1usize;
+    let mut counted_to = 0usize;
+    while pos < bytes.len() {
+        let Some(found) = matcher.find_at(text, pos) else {
+            break;
+        };
+        let start = found.start();
+        let line_start = bytes[pos..start]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(pos, |off| pos + off + 1);
+        let nl = bytes[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|off| start + off);
+        let mut line_end = nl.unwrap_or(bytes.len());
+        if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        let line = &text[line_start..line_end];
+        let col_start = if found.end() <= line_end {
+            Some(start - line_start)
+        } else {
+            matcher.find(line).map(|in_line| in_line.start())
+        };
+        if let Some(col_start) = col_start {
+            count += 1;
+            if matches.len() < per_file {
+                line_num += bytes[counted_to..line_start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                counted_to = line_start;
+                matches.push(LineMatch {
+                    line: line_num,
+                    column: col_start + 1,
+                    text: match_text(line, col_start, line_chars),
+                    before: None,
+                    after: None,
+                    enclosing: None,
+                });
+            }
+        }
+        pos = match nl {
+            Some(idx) => idx + 1,
+            None => break,
+        };
     }
     (count > 0).then_some(FileMatches {
         match_count: count,
@@ -744,7 +885,7 @@ impl Need {
     }
 
     /// `None` when any blob can.
-    fn blobs(&self, bounds: &HashMap<&str, HashMap<i64, u32>>) -> Option<HashSet<i64>> {
+    fn blobs(&self, bounds: &HashMap<&str, IntMap<i64, u32>>) -> Option<IntSet<i64>> {
         match self {
             Self::Anything => None,
             Self::Literal(text) => Some(

@@ -85,6 +85,49 @@ pub(crate) enum Content {
     Unreadable,
 }
 
+/// Reads `path` without a prior `lstat`, proving its open-time `fstat` matched after read and
+/// after close (`lstat`, which also rejects symlinks and junctions).
+pub(crate) fn read_stable_fresh(path: &Path, max_size: u64) -> Result<Content> {
+    let changed = || Error::temporary(format!("{} changed while it was read", path.display()));
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(changed()),
+        Err(error) if is_exhausted(&error) => return Err(Error::io(path, &error)),
+        Err(_) => return Ok(Content::Unreadable),
+    };
+    let expected = match fstat(&file) {
+        Ok(stat) if stat.kind == EntryKind::File => stat,
+        Ok(_) => return Err(changed()),
+        Err(error) => return Err(Error::io(path, &error)),
+    };
+    if expected.size > max_size {
+        return Ok(Content::TooLarge);
+    }
+    let check = |stat: io::Result<Stat>| match stat {
+        Ok(stat) if stat == expected => Ok(()),
+        Ok(_) => Err(changed()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(changed()),
+        Err(error) => Err(Error::io(path, &error)),
+    };
+    let mut bytes = Vec::with_capacity(usize::try_from(expected.size).unwrap_or(0) + 1);
+    match (&file).take(expected.size + 1).read_to_end(&mut bytes) {
+        Ok(_) => {}
+        Err(error) if is_exhausted(&error) => return Err(Error::io(path, &error)),
+        Err(_) => return Ok(Content::Unreadable),
+    }
+    check(fstat(&file))?;
+    drop(file);
+    check(lstat(path))?;
+    if bytes.len() as u64 != expected.size {
+        return Err(changed());
+    }
+    let sniff = &bytes[..bytes.len().min(TEXT_SNIFF_BYTES)];
+    if sniff.contains(&0) {
+        return Ok(Content::Binary);
+    }
+    Ok(Content::Text(bytes))
+}
+
 /// Reads `path` and proves it matched `expected` before open, at open, after read, and after close.
 /// A temporary error when the file changed or vanished, so the refresh retries.
 pub(crate) fn read_stable(path: &Path, expected: &Stat, max_size: u64) -> Result<Content> {
@@ -250,77 +293,83 @@ pub(crate) fn list_dir(dir: &Path) -> io::Result<Vec<Listed>> {
         .access_mode(FILE_LIST_DIRECTORY)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(dir)?;
-    let device = handle_stat(&handle)?.0.device;
-    // u64 words keep each entry 8-byte aligned.
-    let mut buffer = vec![0u64; BUFFER_WORDS];
-    let mut class = FileIdBothDirectoryRestartInfo;
-    let mut listed = Vec::new();
-    loop {
-        // SAFETY: the handle is open, and the buffer is valid for the size passed.
-        let ok = unsafe {
-            GetFileInformationByHandleEx(
-                handle.as_raw_handle(),
-                class,
-                buffer.as_mut_ptr().cast(),
-                win32_len(BUFFER_WORDS * size_of::<u64>())?,
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            let code = error.raw_os_error().map(i32::cast_unsigned);
-            if code == Some(ERROR_NO_MORE_FILES) {
-                return Ok(listed);
-            }
-            let unsupported = [
-                ERROR_INVALID_LEVEL,
-                ERROR_INVALID_PARAMETER,
-                ERROR_NOT_SUPPORTED,
-            ];
-            if listed.is_empty() && code.is_some_and(|code| unsupported.contains(&code)) {
-                return list_dir_by_path(dir);
-            }
-            return Err(error);
-        }
-        class = FileIdBothDirectoryInfo;
-        let mut entry = buffer.as_ptr().cast::<FILE_ID_BOTH_DIR_INFO>();
-        loop {
-            // SAFETY: the call filled the buffer with a chain of entries; each `NextEntryOffset`
-            // stays inside it, and each name has `FileNameLength` bytes after the header.
-            let (info, name) = unsafe {
-                let name = std::slice::from_raw_parts(
-                    (&raw const (*entry).FileName).cast::<u16>(),
-                    (*entry).FileNameLength as usize / 2,
-                );
-                (&*entry, name)
-            };
-            if let Ok(name) = String::from_utf16(name)
-                && name != "."
-                && name != ".."
-            {
-                let attributes = info.FileAttributes;
-                let stat = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileId == 0 {
-                    lstat(&dir.join(&name))
-                } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                    Ok(Stat::other(EntryKind::Dir))
-                } else {
-                    Ok(Stat {
-                        kind: EntryKind::File,
-                        device,
-                        inode: info.FileId.cast_unsigned(),
-                        size: info.EndOfFile.cast_unsigned(),
-                        modified: info.LastWriteTime,
-                        changed: info.ChangeTime,
-                    })
-                };
-                push_found(&mut listed, name, stat);
-            }
-            if info.NextEntryOffset == 0 {
-                break;
-            }
-            // SAFETY: see above.
-            entry = unsafe { entry.byte_add(info.NextEntryOffset as usize) };
-        }
+    let device = handle_device(&handle)?;
+    thread_local! {
+        // u64 words keep each entry 8-byte aligned; reuse avoids 64 KiB alloc+zero per directory.
+        static BUFFER: std::cell::RefCell<Vec<u64>> =
+            std::cell::RefCell::new(vec![0u64; BUFFER_WORDS]);
     }
+    BUFFER.with_borrow_mut(|buffer| {
+        let mut class = FileIdBothDirectoryRestartInfo;
+        let mut listed = Vec::new();
+        loop {
+            // SAFETY: the handle is open, and the buffer is valid for the size passed.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    handle.as_raw_handle(),
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    win32_len(BUFFER_WORDS * size_of::<u64>())?,
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                let code = error.raw_os_error().map(i32::cast_unsigned);
+                if code == Some(ERROR_NO_MORE_FILES) {
+                    return Ok(listed);
+                }
+                let unsupported = [
+                    ERROR_INVALID_LEVEL,
+                    ERROR_INVALID_PARAMETER,
+                    ERROR_NOT_SUPPORTED,
+                ];
+                if listed.is_empty() && code.is_some_and(|code| unsupported.contains(&code)) {
+                    return list_dir_by_path(dir);
+                }
+                return Err(error);
+            }
+            class = FileIdBothDirectoryInfo;
+            let mut entry = buffer.as_ptr().cast::<FILE_ID_BOTH_DIR_INFO>();
+            loop {
+                // SAFETY: the call filled the buffer with a chain of entries; each `NextEntryOffset`
+                // stays inside it, and each name has `FileNameLength` bytes after the header.
+                let (info, name) = unsafe {
+                    let name = std::slice::from_raw_parts(
+                        (&raw const (*entry).FileName).cast::<u16>(),
+                        (*entry).FileNameLength as usize / 2,
+                    );
+                    (&*entry, name)
+                };
+                if let Ok(name) = String::from_utf16(name)
+                    && name != "."
+                    && name != ".."
+                {
+                    let attributes = info.FileAttributes;
+                    let stat =
+                        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileId == 0 {
+                            lstat(&dir.join(&name))
+                        } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                            Ok(Stat::other(EntryKind::Dir))
+                        } else {
+                            Ok(Stat {
+                                kind: EntryKind::File,
+                                device,
+                                inode: info.FileId.cast_unsigned(),
+                                size: info.EndOfFile.cast_unsigned(),
+                                modified: info.LastWriteTime,
+                                changed: info.ChangeTime,
+                            })
+                        };
+                    push_found(&mut listed, name, stat);
+                }
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                // SAFETY: see above.
+                entry = unsafe { entry.byte_add(info.NextEntryOffset as usize) };
+            }
+        }
+    })
 }
 
 /// True for symlinks and junctions. `std`'s `is_symlink` uses the same test, so junctions count
@@ -356,6 +405,24 @@ fn is_name_surrogate(file: &File) -> io::Result<bool> {
 #[cfg(windows)]
 fn win32_len(bytes: usize) -> io::Result<u32> {
     u32::try_from(bytes).map_err(io::Error::other)
+}
+
+/// The volume serial number of an open handle, in one syscall.
+#[cfg(windows)]
+fn handle_device(file: &File) -> io::Result<u64> {
+    use std::mem::zeroed;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    // SAFETY: the struct is plain C data for which all-zero bytes are valid.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    // SAFETY: `file` is open for the duration of the call, and `info` is a valid out-pointer.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(u64::from(info.dwVolumeSerialNumber))
 }
 
 /// The stat of an open handle, and its file attributes.

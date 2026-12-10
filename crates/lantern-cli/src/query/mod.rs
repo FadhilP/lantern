@@ -6,6 +6,8 @@ pub(crate) mod outline;
 pub(crate) mod refs;
 pub(crate) mod symbols;
 
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -20,6 +22,97 @@ use crate::limits::{MAX_LIMIT, MAX_QUERY_CHARS, MAX_SIGNATURE_CHARS};
 use crate::paths;
 use crate::store::shard;
 use crate::workspace::Resolved;
+
+pub(crate) const BATCH_SIZE: usize = 128;
+
+#[derive(Default)]
+pub(crate) struct IntHasher(u64);
+
+impl Hasher for IntHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value.cast_unsigned());
+    }
+}
+
+pub(crate) type IntMap<K, V> = HashMap<K, V, BuildHasherDefault<IntHasher>>;
+pub(crate) type IntSet<K> = HashSet<K, BuildHasherDefault<IntHasher>>;
+
+pub(crate) fn batch_bucket(len: usize) -> usize {
+    if len <= 1 {
+        1
+    } else if len <= 8 {
+        8
+    } else if len <= 32 {
+        32
+    } else {
+        BATCH_SIZE
+    }
+}
+
+pub(crate) fn in_sql(prefix: &str, count: usize, suffix: &str) -> String {
+    let mut sql = String::with_capacity(prefix.len() + count * 2 + suffix.len());
+    sql.push_str(prefix);
+    for i in 0..count {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql.push_str(suffix);
+    sql
+}
+
+/// Pads `ids` to `bucket` by repeating the last id so SQLite reuses one cached `IN` statement.
+pub(crate) fn padded_ids(ids: &[i64], bucket: usize) -> impl Iterator<Item = i64> + '_ {
+    let pad = ids.last().copied().unwrap_or(0);
+    ids.iter()
+        .copied()
+        .chain(std::iter::repeat_n(pad, bucket.saturating_sub(ids.len())))
+}
+
+pub(crate) fn dedup_i64(values: &mut Vec<i64>) {
+    if values.len() > 1 {
+        values.sort_unstable();
+        values.dedup();
+    }
+}
+
+pub(crate) fn col_str<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+    row.get_ref(index)?.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+pub(crate) fn col_blob<'row>(
+    row: &'row rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<&'row [u8]> {
+    row.get_ref(index)?.as_blob().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Blob,
+            Box::new(error),
+        )
+    })
+}
 
 /// Whether a query refreshed first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -102,26 +195,46 @@ pub(crate) struct Opened {
 }
 
 pub(crate) fn open(home: &Home, resolved: &Resolved, freshness: Freshness) -> Result<Opened> {
-    let target = &resolved.target;
-    let not_indexed = || {
+    try_open(home, resolved, freshness)?.ok_or_else(|| {
         Error::failure(format!(
             "{} is not indexed; run `lantern index` first",
-            target.root.display()
+            resolved.target.root.display()
         ))
+    })
+}
+
+pub(crate) fn try_open(
+    home: &Home,
+    resolved: &Resolved,
+    freshness: Freshness,
+) -> Result<Option<Opened>> {
+    let Some(conn) = shard::open_existing(&home.shard_path(&resolved.target.root_key))? else {
+        return Ok(None);
     };
-    let conn = shard::open_existing(&home.shard_path(&target.root_key))?.ok_or_else(not_indexed)?;
+    from_conn(conn, resolved, freshness)
+}
+
+/// Wraps an already-open shard connection in a read-only query snapshot.
+pub(crate) fn from_conn(
+    conn: Connection,
+    resolved: &Resolved,
+    freshness: Freshness,
+) -> Result<Option<Opened>> {
+    conn.set_prepared_statement_cache_capacity(64);
     // One read transaction, so every statement of the query sees one commit.
-    conn.execute_batch("BEGIN")?;
-    let meta = shard::meta(&conn)?.ok_or_else(not_indexed)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -65536; BEGIN")?;
+    let Some(meta) = shard::meta(&conn)? else {
+        return Ok(None);
+    };
     let state = format!("{}\0{}", meta.root_key, meta.generation);
-    Ok(Opened {
+    Ok(Some(Opened {
         conn,
-        root: target.root.clone(),
+        root: resolved.target.root.clone(),
         scope: resolved.scope.clone(),
         freshness,
         indexed_at: meta.indexed_at,
         state: blake3::hash(state.as_bytes()).to_hex()[..16].to_owned(),
-    })
+    }))
 }
 
 impl Opened {
@@ -489,6 +602,23 @@ pub(crate) fn line_at<'text>(lines: &[&'text str], line: u32) -> &'text str {
         .unwrap_or_default()
 }
 
-pub(crate) fn fts_phrase(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "\"\""))
+/// Trigram `AND` query for `detail=none` FTS5; callers verify exact substring order in Rust.
+pub(crate) fn fts_trigram_query(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut parts: Vec<String> = Vec::with_capacity(chars.len().saturating_sub(2));
+    for window in chars.windows(3) {
+        let mut tri = String::with_capacity(8);
+        tri.push('"');
+        for &c in window {
+            if c == '"' {
+                tri.push('"');
+            }
+            tri.push(c);
+        }
+        tri.push('"');
+        if !parts.contains(&tri) {
+            parts.push(tri);
+        }
+    }
+    parts.join(" AND ")
 }

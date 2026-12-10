@@ -182,11 +182,20 @@ pub(crate) fn extractor_version() -> String {
 
 /// Parses `source` and returns its definitions and references.
 pub(crate) fn extract(language: Language, source: &str) -> Extraction {
+    extract_inner(language, source, true)
+}
+
+/// Parses `source` and returns only its definitions, skipping reference captures.
+pub(crate) fn extract_symbols(language: Language, source: &str) -> Extraction {
+    extract_inner(language, source, false)
+}
+
+fn extract_inner(language: Language, source: &str, want_refs: bool) -> Extraction {
     let bytes = f64::from(u32::try_from(source.len()).unwrap_or(u32::MAX));
     let budget = PARSE_BUDGET_PER_MIB
         .mul_f64(bytes / f64::from(1u32 << 20))
         .max(MIN_PARSE_BUDGET);
-    let query = query(language);
+    let (query, roles) = query_and_roles(language);
     let deadline = Instant::now() + budget;
     let timed_out = || Extraction {
         timed_out: true,
@@ -195,25 +204,24 @@ pub(crate) fn extract(language: Language, source: &str) -> Extraction {
     let Some(tree) = parse(language, source, deadline) else {
         return timed_out();
     };
-    let roles: Vec<Role> = query
-        .capture_names()
-        .iter()
-        .map(|name| Role::of(name))
-        .collect();
     let mut tags = Tags::default();
-    let mut cursor = QueryCursor::new();
     let cancelled = Cell::new(false);
-    let mut progress = |_: &_| over(deadline, &cancelled);
-    let options = QueryCursorOptions::new().progress_callback(&mut progress);
-    let mut matches =
-        cursor.matches_with_options(query, tree.root_node(), source.as_bytes(), options);
-    while let Some(found) = matches.next() {
-        tags.add(source, &roles, found.captures());
+    thread_local! {
+        static CURSOR: RefCell<QueryCursor> = RefCell::new(QueryCursor::new());
     }
+    CURSOR.with_borrow_mut(|cursor| {
+        let mut progress = |_: &_| over(deadline, &cancelled);
+        let options = QueryCursorOptions::new().progress_callback(&mut progress);
+        let mut matches =
+            cursor.matches_with_options(query, tree.root_node(), source.as_bytes(), options);
+        while let Some(found) = matches.next() {
+            tags.add(source, roles, found.captures(), want_refs);
+        }
+    });
     if cancelled.get() {
         return timed_out();
     }
-    tags.finish(source, ValueUses::of(language))
+    tags.finish(source, ValueUses::of(language), want_refs)
 }
 
 fn over(deadline: Instant, cancelled: &Cell<bool>) -> ControlFlow<()> {
@@ -302,13 +310,24 @@ fn query_source(language: Language) -> &'static str {
     }
 }
 
-fn query(language: Language) -> &'static Query {
-    static QUERIES: [OnceLock<Query>; Language::ALL.len()] =
+fn query_and_roles(language: Language) -> &'static (Query, Box<[Role]>) {
+    static QUERIES: [OnceLock<(Query, Box<[Role]>)>; Language::ALL.len()] =
         [const { OnceLock::new() }; Language::ALL.len()];
     QUERIES[language as usize].get_or_init(|| {
-        Query::new(&grammar(language), query_source(language))
-            .unwrap_or_else(|error| panic!("bundled {language} tags query is invalid: {error}"))
+        let query = Query::new(&grammar(language), query_source(language))
+            .unwrap_or_else(|error| panic!("bundled {language} tags query is invalid: {error}"));
+        let roles: Box<[Role]> = query
+            .capture_names()
+            .iter()
+            .map(|name| Role::of(name))
+            .collect();
+        (query, roles)
     })
+}
+
+#[cfg(test)]
+fn query(language: Language) -> &'static Query {
+    &query_and_roles(language).0
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -404,7 +423,13 @@ impl ValueUses {
 const MAX_NAME_BYTES: usize = 256;
 
 impl Tags {
-    fn add(&mut self, source: &str, roles: &[Role], captures: &[tree_sitter::QueryCapture<'_>]) {
+    fn add(
+        &mut self,
+        source: &str,
+        roles: &[Role],
+        captures: &[tree_sitter::QueryCapture<'_>],
+        want_refs: bool,
+    ) {
         let mut name = None;
         let mut container = None;
         let mut tagged = None;
@@ -412,7 +437,10 @@ impl Tags {
             match roles[capture.index as usize] {
                 Role::Name if name.is_none() => name = Some(capture.node),
                 Role::Container if container.is_none() => container = Some(capture.node),
-                Role::Definition(_) | Role::Reference(_) | Role::Scope | Role::Local => {
+                Role::Definition(_) | Role::Scope => {
+                    tagged = Some((roles[capture.index as usize], capture.node));
+                }
+                Role::Reference(_) | Role::Local if want_refs => {
                     tagged = Some((roles[capture.index as usize], capture.node));
                 }
                 _ => {}
@@ -461,12 +489,15 @@ impl Tags {
     }
 
     /// Keeps one capture per name, and drops references that are the name of a definition.
-    fn dedup(&mut self) {
+    fn dedup(&mut self, want_refs: bool) {
         // One definition per name; a capture with a container beats the generic capture.
         self.definitions
             .sort_by_key(|definition| (definition.name.start, definition.container.is_none()));
         self.definitions
             .dedup_by_key(|definition| definition.name.clone());
+        if !want_refs {
+            return;
+        }
         let definition_names: Vec<Range<usize>> = self
             .definitions
             .iter()
@@ -512,9 +543,11 @@ impl Tags {
         });
     }
 
-    fn finish(mut self, source: &str, uses: ValueUses) -> Extraction {
-        self.dedup();
-        self.keep_values(source, uses);
+    fn finish(mut self, source: &str, uses: ValueUses, want_refs: bool) -> Extraction {
+        self.dedup(want_refs);
+        if want_refs {
+            self.keep_values(source, uses);
+        }
         self.definitions.sort_by_key(|definition| {
             (
                 definition.node.start,
@@ -566,6 +599,13 @@ impl Tags {
             open.push(symbols.len() - 1);
         }
 
+        if !want_refs {
+            return Extraction {
+                symbols,
+                refs: Vec::new(),
+                timed_out: false,
+            };
+        }
         let mut refs = Vec::with_capacity(self.references.len());
         let mut open: Vec<usize> = Vec::new();
         let mut next = 0;

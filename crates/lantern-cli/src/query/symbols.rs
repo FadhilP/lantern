@@ -1,18 +1,20 @@
 //! `symbols`: where is X defined?
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::rc::Rc;
 
-use rusqlite::Connection;
+use rusqlite::{params, params_from_iter};
 use serde::Serialize;
 
 use super::{
-    Opened, Page, PageRequest, PathFilter, fts_phrase, language_names, line_at, signature,
-    validate_limit, validate_text,
+    BATCH_SIZE, IntMap, Opened, Page, PageRequest, PathFilter, batch_bucket, col_blob, col_str,
+    fts_trigram_query, in_sql, language_names, line_at, padded_ids, signature, validate_limit,
+    validate_text,
 };
 use crate::error::Result;
 use crate::extract::{SymbolKind, truncate_chars};
 use crate::language::FileFlags;
-use crate::store::shard::{self, initials};
+use crate::store::shard;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SymbolQuery {
@@ -83,23 +85,23 @@ pub(crate) fn run(
     let languages = language_names(query.language.as_deref())?;
     let description = format!("symbols:{query:?}:{}", opened.scope);
     let needed = opened.needed(&description, request)?;
-    let passes = |row: &Row| {
-        (query.include_generated || !FileFlags(row.flags).is_generated())
-            && (query.kind.is_empty() || query.kind.contains(&row.hit.kind))
-            && languages.as_ref().is_none_or(|names| {
-                row.hit
-                    .language
-                    .as_deref()
-                    .is_some_and(|language| names.contains(&language))
-            })
-    };
     let (mut rows, other_containers, hidden_near_misses) = match &query.query {
         Some(text) => {
             validate_text("the symbol query", text)?;
-            let keep = |row: &Row| opened.accept(&row.hit.path, &filter) && passes(row);
-            ranked(opened, text, query.exact_only, needed.rows, keep)?
+            ranked(
+                opened,
+                &filter,
+                query,
+                languages.as_deref(),
+                text,
+                needed.rows,
+            )?
         }
-        None => (listed(opened, &filter, needed.rows, passes)?, Vec::new(), 0),
+        None => (
+            listed(opened, &filter, query, languages.as_deref(), needed.rows)?,
+            Vec::new(),
+            0,
+        ),
     };
     // Only the page's own rows are shown; the rest need no text.
     let shown = rows.iter_mut().skip(needed.offset).take(request.limit);
@@ -117,47 +119,91 @@ pub(crate) fn run(
     })
 }
 
+type NameKey = (Tier, bool, usize);
+
+struct CandidateName {
+    id: i64,
+    name: Rc<str>,
+    key: NameKey,
+}
+
 /// The best `rows` definitions whose name matches `text`, best first; for `Container.name` that
 /// matched nothing, other containers that define `name`; and the near misses `exact_only` hid.
 fn ranked(
     opened: &Opened,
+    filter: &PathFilter,
+    query: &SymbolQuery,
+    languages: Option<&[&str]>,
     text: &str,
-    exact_only: bool,
     rows: usize,
-    keep: impl Fn(&Row) -> bool,
 ) -> Result<(Vec<Row>, Vec<String>, usize)> {
     let (container, name) = split_qualified(text);
-    let mut found = candidates(&opened.conn, name)?;
-    found.retain(|row| keep(row));
-    let other_containers = match container {
-        Some(container) => keep_in_container(&mut found, name, container),
-        None => Vec::new(),
-    };
-    drop_constructors_beside_their_type(&mut found);
-    let mut all: Vec<Ranked> = found
-        .into_iter()
-        .map(|row| {
-            let tier = Tier::of(&row.hit.name, name);
-            let inside_word = tier == Tier::Substring && !starts_a_word(&row.hit.name, name);
-            Ranked {
+    let mut cand_names = candidate_names(opened, name)?;
+    if cand_names.is_empty() {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
+    cand_names.sort_unstable_by_key(|candidate| candidate.key);
+
+    let mut all: Vec<Ranked> = Vec::new();
+    let mut other_containers: Vec<String> = Vec::new();
+    let mut exact_matched = false;
+    let mut hidden = 0usize;
+
+    for group in cand_names.chunk_by(|a, b| a.key == b.key) {
+        let group_is_exact = group[0].key.0 <= Tier::ExactIgnoringCase;
+        let counting_hidden = query.exact_only && exact_matched;
+        if counting_hidden && !group_is_exact {
+            // Exact rows are already collected; only count surviving non-exact rows for `hidden`.
+            let mut group_rows = load_group_rows(opened, filter, query, languages, group)?;
+            if let Some(container) = container {
+                group_rows.retain(|row| container_matches(Some(container), row.hit.container.as_deref()));
+            }
+            drop_constructors_beside_their_type(&mut group_rows);
+            hidden += group_rows.len();
+            continue;
+        }
+        let mut group_rows = load_group_rows(opened, filter, query, languages, group)?;
+        if let Some(container) = container {
+            if group_is_exact && all.is_empty() {
+                let found_others = keep_in_container(&mut group_rows, name, container);
+                if !found_others.is_empty() {
+                    other_containers.extend(found_others);
+                    other_containers.sort_unstable();
+                    other_containers.dedup();
+                    other_containers.truncate(5);
+                }
+            } else {
+                group_rows
+                    .retain(|row| container_matches(Some(container), row.hit.container.as_deref()));
+            }
+        }
+        drop_constructors_beside_their_type(&mut group_rows);
+        if group_is_exact && !group_rows.is_empty() {
+            exact_matched = true;
+            other_containers.clear();
+        }
+        for row in group_rows {
+            let (tier, inside_word, name_len) = group[0].key;
+            all.push(Ranked {
                 key: (
                     tier,
                     inside_word,
-                    row.hit.name.len(),
+                    name_len,
                     row.hit.kind.rank(),
                     FileFlags(row.flags).is_test(),
                     row.hit.path.len(),
                 ),
                 row,
-            }
-        })
-        .collect();
-    let is_exact = |ranked: &Ranked| ranked.key.0 <= Tier::ExactIgnoringCase;
-    let mut hidden = 0;
-    if exact_only && all.iter().any(is_exact) {
-        let before = all.len();
-        all.retain(is_exact);
-        hidden = before - all.len();
+            });
+        }
+        // Any later `NameKey` group has strictly worse `(tier, inside_word, name.len())`.
+        let counting_hidden = query.exact_only && exact_matched;
+        if !counting_hidden && all.len() >= rows {
+            break;
+        }
+    }
+    if !all.is_empty() {
+        other_containers.clear();
     }
 
     let order = |a: &Ranked, b: &Ranked| {
@@ -169,7 +215,6 @@ fn ranked(
             .then_with(|| x.column.cmp(&y.column))
             .then_with(|| x.hit.name.cmp(&y.hit.name))
     };
-    // Sort only the rows the page needs; a short query can match most of the index.
     if all.len() > rows {
         all.select_nth_unstable_by(rows, order);
         all.truncate(rows);
@@ -183,37 +228,57 @@ fn ranked(
 fn listed(
     opened: &Opened,
     filter: &PathFilter,
+    query: &SymbolQuery,
+    languages: Option<&[&str]>,
     rows: usize,
-    keep: impl Fn(&Row) -> bool,
 ) -> Result<Vec<Row>> {
-    let mut files = opened.conn.prepare(
+    let mut files = opened.conn.prepare_cached(if languages.is_some() {
         "SELECT f.path, f.flags, f.blob_id, b.language
-         FROM files f JOIN blobs b ON b.id = f.blob_id ORDER BY f.path",
-    )?;
-    let mut symbols = opened.conn.prepare(
+         FROM files f JOIN blobs b ON b.id = f.blob_id
+         WHERE (?1 OR f.flags & 1 = 0)
+         ORDER BY f.path"
+    } else {
+        "SELECT f.path, f.flags, f.blob_id, NULL
+         FROM files f
+         WHERE f.blob_id IS NOT NULL AND (?1 OR f.flags & 1 = 0)
+         ORDER BY f.path"
+    })?;
+    let mut symbols = opened.conn.prepare_cached(
         "SELECT n.name, s.kind, s.container, s.line, s.end_line, s.col, s.start_line
          FROM symbols s JOIN names n ON n.id = s.name_id
          WHERE s.blob_id = ?1 ORDER BY s.line, s.col",
     )?;
-    let files = files.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, u8>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    })?;
+    let mut file_rows = files.query([query.include_generated])?;
     let mut found = Vec::new();
-    for file in files {
-        let (path, flags, blob_id, language) = file?;
-        if !opened.accept(&path, filter) {
+    while let Some(file) = file_rows.next()? {
+        let path = col_str(file, 0)?;
+        if !opened.accept(path, filter) {
             continue;
         }
-        let in_file = symbols.query_map([blob_id], |row| {
-            Ok(Row {
+        let lang = file.get_ref(3)?.as_str_or_null().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        if languages.is_some_and(|names| !lang.is_some_and(|l| names.contains(&l))) {
+            continue;
+        }
+        let flags: u8 = file.get(1)?;
+        let blob_id: i64 = file.get(2)?;
+        let path = path.to_owned();
+        let language = lang.map(str::to_owned);
+        let mut in_file = symbols.query([blob_id])?;
+        while let Some(row) = in_file.next()? {
+            let kind: SymbolKind = row.get(1)?;
+            if !query.kind.is_empty() && !query.kind.contains(&kind) {
+                continue;
+            }
+            found.push(Row {
                 hit: SymbolHit {
                     name: row.get(0)?,
-                    kind: row.get(1)?,
+                    kind,
                     container: row.get(2)?,
                     line: row.get(3)?,
                     end_line: row.get(4)?,
@@ -226,13 +291,7 @@ fn listed(
                 column: row.get(5)?,
                 blob_id,
                 start_line: row.get(6)?,
-            })
-        })?;
-        for row in in_file {
-            let row = row?;
-            if keep(&row) {
-                found.push(row);
-            }
+            });
             if found.len() == rows {
                 return Ok(found);
             }
@@ -260,6 +319,13 @@ pub(crate) fn container_matches(wanted: Option<&str>, found: Option<&str>) -> bo
 /// A constructor shares its type's name, so a query for the type finds both; the type's row
 /// already spans the constructor. A constructor without its type on the list stays.
 fn drop_constructors_beside_their_type(rows: &mut Vec<Row>) {
+    let has_constructor = rows.iter().any(|row| {
+        row.hit.kind == SymbolKind::Method
+            && row.hit.container.as_deref() == Some(row.hit.name.as_str())
+    });
+    if !has_constructor {
+        return;
+    }
     let types: HashSet<(&str, &str)> = rows
         .iter()
         .filter(|row| row.hit.kind.is_type_like())
@@ -305,24 +371,39 @@ fn add_text<'row>(
     body_lines: Option<u32>,
     line_chars: usize,
 ) -> Result<()> {
-    let mut rows_of: HashMap<i64, Vec<&mut Row>> = HashMap::new();
+    let mut rows_of: IntMap<i64, Vec<&mut Row>> = IntMap::default();
     for row in rows {
         rows_of.entry(row.blob_id).or_default().push(row);
     }
-    for (blob_id, rows) in rows_of {
-        let text = shard::blob_text(&opened.conn, blob_id)?;
-        let lines: Vec<&str> = text.lines().collect();
-        for row in rows {
-            row.hit.signature = signature(&lines, row.hit.line, line_chars);
-            let Some(body_lines) = body_lines else {
+    let blob_ids: Vec<i64> = rows_of.keys().copied().collect();
+    for chunk in blob_ids.chunks(BATCH_SIZE) {
+        let bucket = batch_bucket(chunk.len());
+        let sql = in_sql("SELECT id, content, language FROM blobs WHERE id IN (", bucket, ")");
+        let mut stmt = opened.conn.prepare_cached(&sql)?;
+        let mut blobs = stmt.query(params_from_iter(padded_ids(chunk, bucket)))?;
+        while let Some(blob) = blobs.next()? {
+            let blob_id: i64 = blob.get(0)?;
+            let Some(rows) = rows_of.get_mut(&blob_id) else {
                 continue;
             };
-            let first = row.start_line;
-            let last = row.hit.end_line.min(first + body_lines - 1);
-            let text = (first..=last)
-                .map(|line| truncate_chars(line_at(&lines, line), line_chars))
-                .collect();
-            row.hit.body = Some(Body { line: first, text });
+            let text = shard::decompress(col_blob(blob, 1)?)?;
+            let language: Option<String> = blob.get(2)?;
+            let lines: Vec<&str> = text.lines().collect();
+            for row in rows.iter_mut() {
+                if row.hit.language.is_none() {
+                    row.hit.language = language.clone();
+                }
+                row.hit.signature = signature(&lines, row.hit.line, line_chars);
+                let Some(body_lines) = body_lines else {
+                    continue;
+                };
+                let first = row.start_line;
+                let last = row.hit.end_line.min(first + body_lines - 1);
+                let text = (first..=last)
+                    .map(|line| truncate_chars(line_at(&lines, line), line_chars))
+                    .collect();
+                row.hit.body = Some(Body { line: first, text });
+            }
         }
     }
     Ok(())
@@ -339,7 +420,7 @@ enum Tier {
 }
 
 impl Tier {
-    fn of(name: &str, query: &str) -> Self {
+    fn of(name: &str, name_initials: &str, query: &str, query_lower: &str) -> Self {
         if name == query {
             return Self::Exact;
         }
@@ -349,7 +430,7 @@ impl Tier {
         if matches_at(name, 0, query) {
             return Self::Prefix;
         }
-        if initials(name).starts_with(&query.to_lowercase()) {
+        if name_initials.starts_with(query_lower) {
             return Self::Initials;
         }
         Self::Substring
@@ -383,52 +464,156 @@ struct Row {
     blob_id: i64,
 }
 
-/// Names that contain the query, start with it, or have initials that start with it.
-fn candidates(conn: &Connection, name: &str) -> Result<Vec<Row>> {
-    let mut sources = Vec::new();
-    if name.chars().count() >= 3 {
-        sources.push("SELECT rowid FROM names_fts WHERE names_fts MATCH ?1");
+fn contains_ignore_case(haystack: &str, needle: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle.as_bytes();
+        return h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
     }
-    sources
-        .push("SELECT id FROM names WHERE name COLLATE NOCASE >= ?2 AND name COLLATE NOCASE < ?3");
-    sources.push("SELECT id FROM names WHERE initials >= ?4 AND initials < ?5");
-    // CROSS JOIN keeps this order: sampled statistics can make SQLite scan every file instead.
-    let sql = format!(
-        "WITH candidates(id) AS ({})
-         SELECT n.name, s.kind, s.container, s.line, s.end_line, b.language, f.path, f.flags, s.col, s.blob_id, s.start_line
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Candidate symbol names ranked by `(tier, inside_word, name.len())` before joining `symbols`.
+fn candidate_names(opened: &Opened, name: &str) -> Result<Vec<CandidateName>> {
+    let char_count = name.chars().count();
+    let sql = if char_count >= 3 {
+        "WITH candidates(id) AS (
+            SELECT rowid FROM names_fts WHERE names_fts MATCH ?1
+            UNION
+            SELECT id FROM names WHERE name COLLATE NOCASE >= ?2 AND name COLLATE NOCASE < ?3 AND initials IS NOT NULL
+            UNION
+            SELECT id FROM names WHERE initials >= ?4 AND initials < ?5 AND initials IS NOT NULL
+         )
+         SELECT n.id, n.name, n.initials
          FROM candidates c CROSS JOIN names n ON n.id = c.id
-         CROSS JOIN symbols s ON s.name_id = n.id
-         CROSS JOIN blobs b ON b.id = s.blob_id
-         CROSS JOIN files f ON f.blob_id = s.blob_id",
-        sources.join(" UNION ")
-    );
+         WHERE n.initials IS NOT NULL"
+    } else {
+        "WITH candidates(id) AS (
+            SELECT id FROM names WHERE name COLLATE NOCASE >= ?2 AND name COLLATE NOCASE < ?3 AND initials IS NOT NULL
+            UNION
+            SELECT id FROM names WHERE initials >= ?4 AND initials < ?5 AND initials IS NOT NULL
+         )
+         SELECT n.id, n.name, n.initials
+         FROM candidates c CROSS JOIN names n ON n.id = c.id
+         WHERE n.initials IS NOT NULL"
+    };
     let lowered = name.to_lowercase();
     let upper = format!("{name}{}", char::MAX);
     let initials_upper = format!("{lowered}{}", char::MAX);
-    let mut statement = conn.prepare(&sql)?;
-    let rows = statement.query_map(
-        rusqlite::params![fts_phrase(name), name, upper, lowered, initials_upper],
-        |row| {
-            Ok(Row {
+    let fts_query = if char_count >= 3 {
+        fts_trigram_query(name)
+    } else {
+        String::new()
+    };
+    let mut statement = opened.conn.prepare_cached(sql)?;
+    let mut rows = statement.query(params![fts_query, name, upper, lowered, initials_upper])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let sym_name = col_str(row, 1)?;
+        let sym_initials = col_str(row, 2)?;
+        let tier = Tier::of(sym_name, sym_initials, name, &lowered);
+        // `detail=none` FTS5 matches trigrams in any order; drop false positives before joining.
+        if tier == Tier::Substring
+            && char_count > 3
+            && !contains_ignore_case(sym_name, name, &lowered)
+        {
+            continue;
+        }
+        let inside_word = tier == Tier::Substring && !starts_a_word(sym_name, name);
+        found.push(CandidateName {
+            id,
+            key: (tier, inside_word, sym_name.len()),
+            name: Rc::from(sym_name),
+        });
+    }
+    Ok(found)
+}
+
+fn load_group_rows(
+    opened: &Opened,
+    filter: &PathFilter,
+    query: &SymbolQuery,
+    languages: Option<&[&str]>,
+    group: &[CandidateName],
+) -> Result<Vec<Row>> {
+    let mut names_by_id: IntMap<i64, Rc<str>> = IntMap::default();
+    names_by_id.reserve(group.len());
+    let mut ids: Vec<i64> = Vec::with_capacity(group.len());
+    for candidate in group {
+        names_by_id.insert(candidate.id, Rc::clone(&candidate.name));
+        ids.push(candidate.id);
+    }
+    let mut found = Vec::new();
+    for chunk in ids.chunks(BATCH_SIZE) {
+        let bucket = batch_bucket(chunk.len());
+        let sql = if languages.is_some() {
+            in_sql(
+                "SELECT s.name_id, s.kind, s.container, s.line, s.end_line, b.language, f.path, f.flags, s.col, s.blob_id, s.start_line \
+                 FROM symbols s INDEXED BY symbols_name \
+                 CROSS JOIN blobs b ON b.id = s.blob_id \
+                 CROSS JOIN files f ON f.blob_id = s.blob_id AND (? OR f.flags & 1 = 0) \
+                 WHERE s.name_id IN (",
+                bucket,
+                ")",
+            )
+        } else {
+            in_sql(
+                "SELECT s.name_id, s.kind, s.container, s.line, s.end_line, NULL, f.path, f.flags, s.col, s.blob_id, s.start_line \
+                 FROM symbols s INDEXED BY symbols_name \
+                 CROSS JOIN files f ON f.blob_id = s.blob_id AND (? OR f.flags & 1 = 0) \
+                 WHERE s.name_id IN (",
+                bucket,
+                ")",
+            )
+        };
+        let mut statement = opened.conn.prepare_cached(&sql)?;
+        let params = std::iter::once(i64::from(query.include_generated))
+            .chain(padded_ids(chunk, bucket));
+        let mut rows = statement.query(params_from_iter(params))?;
+        while let Some(row) = rows.next()? {
+            let kind: SymbolKind = row.get(1)?;
+            if !query.kind.is_empty() && !query.kind.contains(&kind) {
+                continue;
+            }
+            let path = col_str(row, 6)?;
+            if !opened.accept(path, filter) {
+                continue;
+            }
+            let lang = row.get_ref(5)?.as_str_or_null().map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+            if languages.is_some_and(|names| !lang.is_some_and(|l| names.contains(&l))) {
+                continue;
+            }
+            let name_id: i64 = row.get(0)?;
+            let Some(sym_name) = names_by_id.get(&name_id) else {
+                continue;
+            };
+            found.push(Row {
                 hit: SymbolHit {
-                    name: row.get(0)?,
-                    kind: row.get(1)?,
+                    name: sym_name.to_string(),
+                    kind,
                     container: row.get(2)?,
                     line: row.get(3)?,
                     end_line: row.get(4)?,
                     signature: String::new(),
-                    language: row.get(5)?,
-                    path: row.get(6)?,
+                    language: lang.map(str::to_owned),
+                    path: path.to_owned(),
                     body: None,
                 },
                 flags: row.get(7)?,
                 column: row.get(8)?,
                 blob_id: row.get(9)?,
                 start_line: row.get(10)?,
-            })
-        },
-    )?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+            });
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -437,7 +622,7 @@ mod tests {
 
     #[test]
     fn a_substring_at_a_word_start_is_told_from_one_inside_a_word() {
-        assert_eq!(Tier::of("parseTreeNode", "tree"), Tier::Substring);
+        assert_eq!(Tier::of("parseTreeNode", "ptn", "tree", "tree"), Tier::Substring);
         assert!(starts_a_word("parseTreeNode", "tree"));
         assert!(starts_a_word("parse_tree", "tree"));
         assert!(!starts_a_word("streetreeIndex", "tree"));

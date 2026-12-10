@@ -176,11 +176,11 @@ fn is_lockfile(path: &str) -> bool {
 }
 
 fn is_test_path(path: &str) -> bool {
-    let mut components: Vec<&str> = path.split('/').collect();
-    let file_name = components.pop().unwrap_or_default();
-    let in_test_dir = components
-        .iter()
-        .any(|dir| matches!(*dir, "test" | "tests" | "__tests__"));
+    let (dir, file_name) = path.rsplit_once('/').unwrap_or(("", path));
+    let in_test_dir = !dir.is_empty()
+        && dir
+            .split('/')
+            .any(|part| matches!(part, "test" | "tests" | "__tests__"));
     let stem = file_name.split('.').next().unwrap_or_default();
     in_test_dir
         || stem.ends_with("_test")

@@ -22,6 +22,7 @@ use crate::source::SourceKind;
 use crate::store::shard::{self, Counts};
 use crate::store::{is_newer, remove_database, schema_version};
 use crate::workspace::{self, Resolved};
+use crate::trace;
 
 /// Settings that every command shares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,8 +108,11 @@ impl Lantern {
                 "the index was updated, but a query held it open, so removed content can still be in the write-ahead log; run `lantern index` again",
             ));
         }
-        let conn = shard::open_existing(&self.home.shard_path(&target.root_key))?
-            .ok_or_else(|| Error::failure("the index was not written"))?;
+        let conn = match refreshed.conn {
+            Some(conn) => conn,
+            None => shard::open_existing(&self.home.shard_path(&target.root_key))?
+                .ok_or_else(|| Error::failure("the index was not written"))?,
+        };
         Ok(IndexReport {
             root: target.root.to_string_lossy().into_owned(),
             source: target.source,
@@ -207,17 +211,20 @@ impl Lantern {
     /// `lantern index`, and a broad root also needs `--force`, so an agent that started in the
     /// wrong folder does not index a whole disk.
     fn refuse_first_index(&self, target: &Target, by_query: bool, force: bool) -> Result<()> {
+        let broad = workspace::is_broad_root(&target.root);
+        let plain_folder = target.source == SourceKind::Folder;
+        if (!broad || force) && !(by_query && plain_folder) {
+            return Ok(());
+        }
         if was_indexed(&self.home.shard_path(&target.root_key))? {
             return Ok(());
         }
         let root = target.root.display();
-        let broad = workspace::is_broad_root(&target.root);
         if broad && !force {
             return Err(Error::usage(format!(
                 "{root} is the home folder, holds it, or is a drive root, so Lantern does not index it: that can take long and use much disk. Run the command inside a project folder. Index this folder only if the user asked for it: lantern index \"{root}\" --force"
             )));
         }
-        let plain_folder = target.source == SourceKind::Folder;
         if by_query && plain_folder {
             return Err(Error::usage(format!(
                 "{root} is not in a Git repository and has no index; Lantern indexes a plain folder only on request. If the user asked to search this folder, run: lantern index \"{root}\". Otherwise ask the user first, or run the command inside a Git repository"
@@ -228,7 +235,8 @@ impl Lantern {
 
     /// Resolves the root at `cwd`, refreshes it unless `freshness` is stale, and opens it.
     fn open_root(&self, cwd: &Path, freshness: Freshness) -> Result<(Opened, Resolved)> {
-        self.open_resolved(workspace::resolve(cwd, &self.home)?, freshness)
+        let resolved = trace::time("resolve", || workspace::resolve(cwd, &self.home))?;
+        self.open_resolved(resolved, freshness)
     }
 
     fn open_resolved(
@@ -237,23 +245,38 @@ impl Lantern {
         freshness: Freshness,
     ) -> Result<(Opened, Resolved)> {
         // Agents send their first queries in parallel, all with `--stale-ok`; without an index
-        // yet, each would fail.
-        let freshness = match freshness {
-            Freshness::Stale if !was_indexed(&self.home.shard_path(&resolved.target.root_key))? => {
-                Freshness::Walk
+        // yet, each would fail. Open once directly on the fast path instead of probing first.
+        if freshness == Freshness::Stale {
+            match trace::time("open shard", || {
+                query::try_open(&self.home, &resolved, Freshness::Stale)
+            })? {
+                Some(opened) if opened.indexed_at.is_some() => return Ok((opened, resolved)),
+                Some(_) => {}
+                None if was_indexed(&self.home.shard_path(&resolved.target.root_key))? => {
+                    return Err(Error::failure(format!(
+                        "{} is not indexed; run `lantern index` first",
+                        resolved.target.root.display()
+                    )));
+                }
+                None => {}
             }
-            other => other,
-        };
-        if freshness == Freshness::Walk {
-            self.refuse_first_index(&resolved.target, true, false)?;
-            refresh::refresh(
-                &self.home,
-                &resolved.target,
-                &self.settings,
-                Mode::Incremental,
-            )?;
         }
-        let opened = query::open(&self.home, &resolved, freshness)?;
+        self.refuse_first_index(&resolved.target, true, false)?;
+        let refreshed = refresh::refresh(
+            &self.home,
+            &resolved.target,
+            &self.settings,
+            Mode::Incremental,
+        )?;
+        let opened = match refreshed.conn {
+            Some(conn) => query::from_conn(conn, &resolved, Freshness::Walk)?.ok_or_else(|| {
+                Error::failure(format!(
+                    "{} is not indexed; run `lantern index` first",
+                    resolved.target.root.display()
+                ))
+            })?,
+            None => query::open(&self.home, &resolved, Freshness::Walk)?,
+        };
         Ok((opened, resolved))
     }
 
@@ -265,7 +288,7 @@ impl Lantern {
         page: &PageRequest,
     ) -> Result<SymbolsFound> {
         let (opened, resolved) = self.open_root(cwd, freshness)?;
-        let mut found = query::symbols::run(&opened, query, page)?;
+        let mut found = trace::time("query", || query::symbols::run(&opened, query, page))?;
         rebase(
             &resolved.scope,
             found.page.rows.iter_mut().map(|hit| &mut hit.path),
@@ -281,7 +304,7 @@ impl Lantern {
         page: &PageRequest,
     ) -> Result<CodeFound> {
         let (opened, resolved) = self.open_root(cwd, freshness)?;
-        let mut found = query::code::run(&opened, query, page)?;
+        let mut found = trace::time("query", || query::code::run(&opened, query, page))?;
         rebase(
             &resolved.scope,
             found.page.rows.iter_mut().map(|hit| &mut hit.path),
@@ -297,7 +320,7 @@ impl Lantern {
         page: &PageRequest,
     ) -> Result<Page<RefHit>> {
         let (opened, resolved) = self.open_root(cwd, freshness)?;
-        let mut found = query::refs::run(&opened, query, page)?;
+        let mut found = trace::time("query", || query::refs::run(&opened, query, page))?;
         rebase(
             &resolved.scope,
             found.rows.iter_mut().map(|hit| &mut hit.path),
@@ -375,7 +398,9 @@ impl Lantern {
                 .ok_or_else(|| Error::usage(format!("{file} is outside the workspace")))?;
             query::outline::run(&opened, "", &relative, max_file_size, page)?
         } else {
-            query::outline::run(&opened, &resolved.scope, file, max_file_size, page)?
+            trace::time("query", || {
+                query::outline::run(&opened, &resolved.scope, file, max_file_size, page)
+            })?
         };
         rebase(&resolved.scope, std::iter::once(&mut outline.path));
         Ok(outline)
@@ -406,10 +431,10 @@ impl Lantern {
 
     /// Mirrors `refuse_first_index` for a query.
     fn query_may_index(&self, target: &Target) -> Result<bool> {
-        if was_indexed(&self.home.shard_path(&target.root_key))? {
+        if target.source != SourceKind::Folder && !workspace::is_broad_root(&target.root) {
             return Ok(true);
         }
-        Ok(target.source != SourceKind::Folder && !workspace::is_broad_root(&target.root))
+        was_indexed(&self.home.shard_path(&target.root_key))
     }
 }
 

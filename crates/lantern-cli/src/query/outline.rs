@@ -1,5 +1,6 @@
 //! `outline`: what is in this file? Symbols nested by line range and by container.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::OptionalExtension;
@@ -79,26 +80,39 @@ pub(crate) fn run(
             return Err(not_indexed(opened, &full, &shown)?);
         }
     };
-    let mut statement = opened.conn.prepare(
+    let mut statement = opened.conn.prepare_cached(
         "SELECT n.name, s.kind, s.line, s.end_line, s.container
-         FROM files f JOIN symbols s ON s.blob_id = f.blob_id JOIN names n ON n.id = s.name_id
-         WHERE f.path = ?1 ORDER BY s.line, s.end_line DESC, s.col",
+         FROM symbols s JOIN names n ON n.id = s.name_id
+         WHERE s.blob_id = ?1 ORDER BY s.line, s.end_line DESC, s.col",
     )?;
-    let text = shard::blob_text(&opened.conn, blob_id)?;
-    let lines: Vec<&str> = text.lines().collect();
-    let flat: Vec<OutlineNode> = statement
-        .query_map([&full], |row| {
-            Ok(OutlineNode {
-                name: row.get(0)?,
-                kind: row.get(1)?,
-                line: row.get(2)?,
-                end_line: row.get(3)?,
-                signature: signature(&lines, row.get(2)?, request.line_chars),
-                container: row.get(4)?,
-                children: Vec::new(),
-            })
+    let raw: Vec<(String, SymbolKind, u32, u32, Option<String>)> = statement
+        .query_map([blob_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let flat: Vec<OutlineNode> = if raw.is_empty() {
+        Vec::new()
+    } else {
+        let text = shard::blob_text(&opened.conn, blob_id)?;
+        let lines: Vec<&str> = text.lines().collect();
+        raw.into_iter()
+            .map(|(name, kind, line, end_line, container)| OutlineNode {
+                name,
+                kind,
+                line,
+                end_line,
+                signature: signature(&lines, line, request.line_chars),
+                container,
+                children: Vec::new(),
+            })
+            .collect()
+    };
     let symbols = opened.page(
         &format!("outline:{full}"),
         request,
@@ -135,7 +149,7 @@ pub(crate) fn from_disk(
         }
     };
     let language = Language::detect(shown, &text);
-    let extraction = language.map(|language| extract::extract(language, &text));
+    let extraction = language.map(|language| extract::extract_symbols(language, &text));
     let lines: Vec<&str> = text.lines().collect();
     let mut symbols: Vec<extract::Symbol> = extraction
         .as_ref()
@@ -177,14 +191,18 @@ const FOLDER_LISTING: usize = 10;
 /// The error for a path the index lacks: the files inside it when it is a folder, or else indexed
 /// text files of the same name, since the caller often guessed the folder.
 fn not_indexed(opened: &Opened, full: &str, shown: &str) -> Result<Error> {
-    let mut statement = opened.conn.prepare(
+    let prefix = format!("{full}/");
+    let upper = format!("{full}0");
+    let mut statement = opened.conn.prepare_cached(
         "SELECT path FROM files WHERE blob_id IS NOT NULL
-           AND substr(path, 1, length(?1) + 1) = ?1 || '/'
-         ORDER BY path",
+           AND path >= ?1 AND path < ?2
+         ORDER BY path LIMIT ?3",
     )?;
     let inside: Vec<String> = statement
-        .query_map([full], |row| row.get::<_, String>(0))?
-        .take(FOLDER_LISTING + 1)
+        .query_map(
+            rusqlite::params![prefix, upper, (FOLDER_LISTING + 1) as i64],
+            |row| row.get::<_, String>(0),
+        )?
         .map(|path| path.map(|path| paths::from_dir(&opened.scope, &path)))
         .collect::<rusqlite::Result<_>>()?;
     if !inside.is_empty() {
@@ -249,14 +267,21 @@ fn is_inside(node: &OutlineNode, outer: &OutlineNode) -> bool {
 /// Moves members defined outside their type (Rust `impl`, Go receivers) under the type, when
 /// the type comes first in the file.
 fn adopt_members(roots: Vec<OutlineNode>) -> Vec<OutlineNode> {
-    let mut kept: Vec<OutlineNode> = Vec::new();
+    let mut kept: Vec<OutlineNode> = Vec::with_capacity(roots.len());
+    let mut owners: HashMap<String, usize> = HashMap::new();
     for node in roots {
-        let owner = kept.iter().position(|root| {
-            root.kind.is_type_like() && node.container.as_deref() == Some(root.name.as_str())
-        });
+        let owner = node
+            .container
+            .as_deref()
+            .and_then(|container| owners.get(container).copied());
         match owner {
             Some(index) => kept[index].children.push(node),
-            None => kept.push(node),
+            None => {
+                if node.kind.is_type_like() {
+                    owners.entry(node.name.clone()).or_insert(kept.len());
+                }
+                kept.push(node);
+            }
         }
     }
     kept
