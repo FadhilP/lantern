@@ -21,8 +21,8 @@ use crate::refresh::{self, Mode, RefreshCounts, Settings, Target};
 use crate::source::SourceKind;
 use crate::store::shard::{self, Counts};
 use crate::store::{is_newer, remove_database, schema_version};
-use crate::workspace::{self, Resolved};
 use crate::trace;
+use crate::workspace::{self, Resolved};
 
 /// Settings that every command shares.
 #[derive(Debug, Clone, PartialEq, Eq)]

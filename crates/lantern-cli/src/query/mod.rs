@@ -91,7 +91,10 @@ pub(crate) fn dedup_i64(values: &mut Vec<i64>) {
     }
 }
 
-pub(crate) fn col_str<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+pub(crate) fn col_str<'row>(
+    row: &'row rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<&'row str> {
     row.get_ref(index)?.as_str().map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(
             index,

@@ -344,12 +344,7 @@ fn list_tree(
         .iter()
         .map(|path| fold_path(path, ignore_case))
         .collect();
-    let tracked_dirs = ancestor_dirs(
-        tracked
-            .keys()
-            .chain(&gitlinks)
-            .map(Cow::as_ref),
-    );
+    let tracked_dirs = ancestor_dirs(tracked.keys().chain(&gitlinks).map(Cow::as_ref));
     let mut excludes = repo
         .excludes(index, None, Source::WorktreeThenIdMappingIfNotSkipped)
         .map_err(|error| Error::failure(format!("Git excludes: {error}")))?;

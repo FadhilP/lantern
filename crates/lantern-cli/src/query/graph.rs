@@ -443,8 +443,8 @@ impl Builder<'_> {
                 ") ORDER BY s.name_id, s.id, f.path",
             );
             let mut statement = self.opened.conn.prepare_cached(&sql)?;
-            let params = std::iter::once(i64::from(self.include_generated))
-                .chain(padded_ids(chunk, bucket));
+            let params =
+                std::iter::once(i64::from(self.include_generated)).chain(padded_ids(chunk, bucket));
             let mut rows = statement.query(params_from_iter(params))?;
             while let Some(row) = rows.next()? {
                 let name_id: i64 = row.get(0)?;
@@ -517,8 +517,8 @@ impl Builder<'_> {
                 ")",
             );
             let mut statement = self.opened.conn.prepare_cached(&sql)?;
-            let params = std::iter::once(i64::from(self.include_generated))
-                .chain(padded_ids(chunk, bucket));
+            let params =
+                std::iter::once(i64::from(self.include_generated)).chain(padded_ids(chunk, bucket));
             let mut rows = statement.query(params_from_iter(params))?;
             while let Some(row) = rows.next()? {
                 let path = col_str(row, 1)?;
@@ -710,7 +710,9 @@ impl Builder<'_> {
         let empty: Rc<[CallerSite]> = Rc::from([]);
         if let Some(files) = self.callers_by_name_id.get_mut(&name_id) {
             for (blob_id, indices) in blobs_to_indices {
-                let sites = decoded.remove(&blob_id).unwrap_or_else(|| Rc::clone(&empty));
+                let sites = decoded
+                    .remove(&blob_id)
+                    .unwrap_or_else(|| Rc::clone(&empty));
                 for file_idx in indices {
                     files[file_idx].sites = Some(Rc::clone(&sites));
                 }
@@ -861,7 +863,12 @@ impl Builder<'_> {
                     let Some(sites) = &file.sites else {
                         continue;
                     };
-                    (Rc::clone(&file.path), file.blob_id, file.test, Rc::clone(sites))
+                    (
+                        Rc::clone(&file.path),
+                        file.blob_id,
+                        file.test,
+                        Rc::clone(sites),
+                    )
                 };
                 for site in sites.iter() {
                     let from = match site.enclosing {

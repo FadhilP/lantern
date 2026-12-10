@@ -181,7 +181,10 @@ fn stat_entry(path: &Path, dir_cache: &mut DirStatCache) -> std::io::Result<Stat
                 *dir_cache = None;
             }
         }
-        if let Some(stat) = dir_cache.as_ref().and_then(|(_, map)| map.get(name).copied()) {
+        if let Some(stat) = dir_cache
+            .as_ref()
+            .and_then(|(_, map)| map.get(name).copied())
+        {
             return Ok(stat);
         }
     }

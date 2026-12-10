@@ -106,7 +106,10 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     // Autocheckpoint at 4000 pages (~32 MiB) so multi-file edits don't stall on commit.
     // Close skips its checkpoint: its disk flush costs ~100 ms on Windows. `refresh` empties the WAL
     // when a commit removes content or the WAL grows past `WAL_LIMIT`.
-    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     conn.execute_batch(
         "PRAGMA secure_delete = ON; PRAGMA cache_size = -65536; PRAGMA threads = 4; PRAGMA wal_autocheckpoint = 4000",
     )?;
@@ -737,10 +740,8 @@ impl Names {
                         .execute(params![name, initials(name)])?;
                     let id = conn.last_insert_rowid();
                     if !self.defer_fts {
-                        conn.prepare_cached(
-                            "INSERT INTO names_fts (rowid, name) VALUES (?1, ?2)",
-                        )?
-                        .execute(params![id, name])?;
+                        conn.prepare_cached("INSERT INTO names_fts (rowid, name) VALUES (?1, ?2)")?
+                            .execute(params![id, name])?;
                     }
                     id
                 }

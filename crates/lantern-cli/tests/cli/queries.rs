@@ -250,7 +250,10 @@ fn symbol_ranking_puts_exact_then_prefix_then_initials_then_substring() {
         names(&f.ok(&["symbols", "gUBI"])),
         strings(&["getUserById"])
     );
-    f.write("cases.ts", "export function minus() {}\nexport const Minus = 1;\n");
+    f.write(
+        "cases.ts",
+        "export function minus() {}\nexport const Minus = 1;\n",
+    );
     assert_eq!(
         names(&f.ok(&["symbols", "Minus"])),
         strings(&["Minus", "minus"]),

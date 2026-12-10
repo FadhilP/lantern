@@ -164,17 +164,16 @@ impl Pending {
     fn flush(&mut self, conn: &Connection) -> Result<()> {
         if !self.deletes.is_empty() {
             self.deletes.sort_unstable();
-            let mut delete = conn.prepare_cached(
-                "DELETE FROM ref_names WHERE name_id = ?1 AND blob_id = ?2",
-            )?;
+            let mut delete =
+                conn.prepare_cached("DELETE FROM ref_names WHERE name_id = ?1 AND blob_id = ?2")?;
             for (name_id, blob) in self.deletes.drain(..) {
                 delete.execute(params![name_id, blob])?;
             }
         }
         if !self.names.is_empty() {
             self.names.sort_unstable();
-            let mut name = conn
-                .prepare_cached("INSERT INTO ref_names (name_id, blob_id) VALUES (?1, ?2)")?;
+            let mut name =
+                conn.prepare_cached("INSERT INTO ref_names (name_id, blob_id) VALUES (?1, ?2)")?;
             for (name_id, blob) in self.names.drain(..) {
                 name.execute(params![name_id, blob])?;
             }

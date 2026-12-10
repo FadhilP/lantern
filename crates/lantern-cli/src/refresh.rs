@@ -270,7 +270,9 @@ fn refresh_shard(
         trace::time("optimize", || conn.execute_batch("PRAGMA optimize"))?;
     }
     if enable_wal_after {
-        conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get::<_, String>(0))?;
+        conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        })?;
     }
     if !staging {
         committed.refreshed.conn = Some(conn);
@@ -639,63 +641,72 @@ impl Job<'_> {
         if reextract {
             reextract_all(tx, &mut ids, &mut names, &mut ref_names, &mut counts)?;
         } else {
-            reextract_blobs(tx, &mut ids, &mut names, &mut ref_names, &mut counts, &retry)?;
+            reextract_blobs(
+                tx,
+                &mut ids,
+                &mut names,
+                &mut ref_names,
+                &mut counts,
+                &retry,
+            )?;
         }
 
         let mut rows: Vec<(&String, FileRow)> = Vec::with_capacity(diff.candidates.len());
         let mut touched: Vec<i64> = Vec::new();
-        let mut record_prepared =
-            |index: usize, prepared: Prepared, inserted: &mut HashMap<BlobKey, i64>| -> Result<()> {
-                let (path, entry) = diff.candidates[index];
-                let mut flags = entry.flags.0;
-                let blob_id = match prepared {
-                    Prepared::Known { blob_id, reused } => {
-                        counts.reused += u64::from(reused);
-                        blob_id
-                    }
-                    Prepared::New(blob) => {
-                        counts.parse_timeouts += u64::from(blob.extraction.timed_out);
-                        if let Some(&id) = inserted.get(&blob.key) {
-                            Some(id)
-                        } else {
-                            let id = shard::insert_blob(
-                                tx,
-                                &mut ids,
-                                &mut names,
-                                &mut trigrams,
-                                &mut ref_names,
-                                &blob,
-                            )?;
-                            inserted.insert(blob.key, id);
-                            Some(id)
-                        }
-                    }
-                    Prepared::Unreadable => {
-                        flags |= FileFlags::UNREADABLE;
-                        None
-                    }
-                };
-                let old = existing.get(path);
-                if old.is_none_or(|old| old.blob_id != blob_id || old.flags != flags) {
-                    counts.changed += 1;
-                    results_changed = true;
+        let mut record_prepared = |index: usize,
+                                   prepared: Prepared,
+                                   inserted: &mut HashMap<BlobKey, i64>|
+         -> Result<()> {
+            let (path, entry) = diff.candidates[index];
+            let mut flags = entry.flags.0;
+            let blob_id = match prepared {
+                Prepared::Known { blob_id, reused } => {
+                    counts.reused += u64::from(reused);
+                    blob_id
                 }
-                if let Some(old_blob) = old
-                    .and_then(|old| old.blob_id)
-                    .filter(|&old| Some(old) != blob_id)
-                {
-                    touched.push(old_blob);
+                Prepared::New(blob) => {
+                    counts.parse_timeouts += u64::from(blob.extraction.timed_out);
+                    if let Some(&id) = inserted.get(&blob.key) {
+                        Some(id)
+                    } else {
+                        let id = shard::insert_blob(
+                            tx,
+                            &mut ids,
+                            &mut names,
+                            &mut trigrams,
+                            &mut ref_names,
+                            &blob,
+                        )?;
+                        inserted.insert(blob.key, id);
+                        Some(id)
+                    }
                 }
-                rows.push((
-                    path,
-                    FileRow {
-                        blob_id,
-                        flags,
-                        stat: entry.stat,
-                    },
-                ));
-                Ok(())
+                Prepared::Unreadable => {
+                    flags |= FileFlags::UNREADABLE;
+                    None
+                }
             };
+            let old = existing.get(path);
+            if old.is_none_or(|old| old.blob_id != blob_id || old.flags != flags) {
+                counts.changed += 1;
+                results_changed = true;
+            }
+            if let Some(old_blob) = old
+                .and_then(|old| old.blob_id)
+                .filter(|&old| Some(old) != blob_id)
+            {
+                touched.push(old_blob);
+            }
+            rows.push((
+                path,
+                FileRow {
+                    blob_id,
+                    flags,
+                    stat: entry.stat,
+                },
+            ));
+            Ok(())
+        };
 
         let prepare_span = trace::span("prepare blobs");
         if small_batch {
@@ -790,9 +801,8 @@ impl Job<'_> {
             } else {
                 HashMap::new()
             };
-            let prepare = |(path, entry): &(&String, &Entry)| {
-                self.prepare(path, entry, &reuse, &stored_keys)
-            };
+            let prepare =
+                |(path, entry): &(&String, &Entry)| self.prepare(path, entry, &reuse, &stored_keys);
             prepare_all(&diff.candidates, prepare, |index, prepared| {
                 record_prepared(index, prepared, &mut inserted)
             })?;
@@ -1003,10 +1013,7 @@ fn build_reuse(
         return HashMap::new();
     }
     if candidates.len() <= 64 {
-        let wanted: HashSet<&str> = candidates
-            .iter()
-            .map(|(path, _)| file_name(path))
-            .collect();
+        let wanted: HashSet<&str> = candidates.iter().map(|(path, _)| file_name(path)).collect();
         return existing
             .iter()
             .filter(|(path, row)| wanted.contains(file_name(path)) && trusted(path, row))

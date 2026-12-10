@@ -94,7 +94,11 @@ pub(crate) fn run(
         let mut decoded: IntMap<i64, Vec<refs::Ref>> = IntMap::default();
         for chunk in blob_ids.chunks(BATCH_SIZE) {
             let bucket = batch_bucket(chunk.len());
-            let sql = in_sql("SELECT blob_id, groups FROM refs WHERE blob_id IN (", bucket, ")");
+            let sql = in_sql(
+                "SELECT blob_id, groups FROM refs WHERE blob_id IN (",
+                bucket,
+                ")",
+            );
             let mut stmt = opened.conn.prepare_cached(&sql)?;
             let mut groups = stmt.query(params_from_iter(padded_ids(chunk, bucket)))?;
             while let Some(row) = groups.next()? {

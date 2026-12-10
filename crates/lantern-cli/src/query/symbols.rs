@@ -156,7 +156,8 @@ fn ranked(
             // Exact rows are already collected; only count surviving non-exact rows for `hidden`.
             let mut group_rows = load_group_rows(opened, filter, query, languages, group)?;
             if let Some(container) = container {
-                group_rows.retain(|row| container_matches(Some(container), row.hit.container.as_deref()));
+                group_rows
+                    .retain(|row| container_matches(Some(container), row.hit.container.as_deref()));
             }
             drop_constructors_beside_their_type(&mut group_rows);
             hidden += group_rows.len();
@@ -378,7 +379,11 @@ fn add_text<'row>(
     let blob_ids: Vec<i64> = rows_of.keys().copied().collect();
     for chunk in blob_ids.chunks(BATCH_SIZE) {
         let bucket = batch_bucket(chunk.len());
-        let sql = in_sql("SELECT id, content, language FROM blobs WHERE id IN (", bucket, ")");
+        let sql = in_sql(
+            "SELECT id, content, language FROM blobs WHERE id IN (",
+            bucket,
+            ")",
+        );
         let mut stmt = opened.conn.prepare_cached(&sql)?;
         let mut blobs = stmt.query(params_from_iter(padded_ids(chunk, bucket)))?;
         while let Some(blob) = blobs.next()? {
@@ -568,8 +573,8 @@ fn load_group_rows(
             )
         };
         let mut statement = opened.conn.prepare_cached(&sql)?;
-        let params = std::iter::once(i64::from(query.include_generated))
-            .chain(padded_ids(chunk, bucket));
+        let params =
+            std::iter::once(i64::from(query.include_generated)).chain(padded_ids(chunk, bucket));
         let mut rows = statement.query(params_from_iter(params))?;
         while let Some(row) = rows.next()? {
             let kind: SymbolKind = row.get(1)?;
@@ -622,7 +627,10 @@ mod tests {
 
     #[test]
     fn a_substring_at_a_word_start_is_told_from_one_inside_a_word() {
-        assert_eq!(Tier::of("parseTreeNode", "ptn", "tree", "tree"), Tier::Substring);
+        assert_eq!(
+            Tier::of("parseTreeNode", "ptn", "tree", "tree"),
+            Tier::Substring
+        );
         assert!(starts_a_word("parseTreeNode", "tree"));
         assert!(starts_a_word("parse_tree", "tree"));
         assert!(!starts_a_word("streetreeIndex", "tree"));

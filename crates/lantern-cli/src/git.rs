@@ -111,7 +111,8 @@ pub(crate) fn diff(root: &Path, range: Option<&str>) -> Result<Diff> {
             Ok((working_tree, diff?, None))
         })?,
         None => thread::scope(|scope| -> Result<_> {
-            let ls = scope.spawn(|| run(root, &["ls-files", "--others", "--exclude-standard", "-z"]));
+            let ls =
+                scope.spawn(|| run(root, &["ls-files", "--others", "--exclude-standard", "-z"]));
             let diff = run(root, &diff_args);
             let untracked = ls
                 .join()

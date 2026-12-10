@@ -345,21 +345,21 @@ pub(crate) fn list_dir(dir: &Path) -> io::Result<Vec<Listed>> {
                     && name != ".."
                 {
                     let attributes = info.FileAttributes;
-                    let stat =
-                        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileId == 0 {
-                            lstat(&dir.join(&name))
-                        } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                            Ok(Stat::other(EntryKind::Dir))
-                        } else {
-                            Ok(Stat {
-                                kind: EntryKind::File,
-                                device,
-                                inode: info.FileId.cast_unsigned(),
-                                size: info.EndOfFile.cast_unsigned(),
-                                modified: info.LastWriteTime,
-                                changed: info.ChangeTime,
-                            })
-                        };
+                    let stat = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileId == 0
+                    {
+                        lstat(&dir.join(&name))
+                    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                        Ok(Stat::other(EntryKind::Dir))
+                    } else {
+                        Ok(Stat {
+                            kind: EntryKind::File,
+                            device,
+                            inode: info.FileId.cast_unsigned(),
+                            size: info.EndOfFile.cast_unsigned(),
+                            modified: info.LastWriteTime,
+                            changed: info.ChangeTime,
+                        })
+                    };
                     push_found(&mut listed, name, stat);
                 }
                 if info.NextEntryOffset == 0 {

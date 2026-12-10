@@ -465,10 +465,12 @@ impl Pending {
 
     pub(crate) fn add(&mut self, conn: &Connection, blob: i64, trigrams: &Trigrams) -> Result<()> {
         self.flush_between_blocks(conn, blob)?;
-        self.changes
-            .extend(trigrams.0.iter().map(|&(trigram, seen)| {
-                Change::add(trigram, Posting::new(blob, seen))
-            }));
+        self.changes.extend(
+            trigrams
+                .0
+                .iter()
+                .map(|&(trigram, seen)| Change::add(trigram, Posting::new(blob, seen))),
+        );
         self.flush_when_full(conn)
     }
 
@@ -478,8 +480,12 @@ impl Pending {
         blob: i64,
         trigrams: &Trigrams,
     ) -> Result<()> {
-        self.changes
-            .extend(trigrams.0.iter().map(|&(trigram, _)| Change::remove(trigram, blob)));
+        self.changes.extend(
+            trigrams
+                .0
+                .iter()
+                .map(|&(trigram, _)| Change::remove(trigram, blob)),
+        );
         self.flush_when_full(conn)
     }
 
@@ -515,9 +521,8 @@ impl Pending {
         }
         sort(&mut changes, self.started_empty);
         let mut read = conn.prepare_cached("SELECT entries FROM trigrams WHERE k = ?1")?;
-        let mut write = conn.prepare_cached(
-            "INSERT OR REPLACE INTO trigrams (k, entries) VALUES (?1, ?2)",
-        )?;
+        let mut write =
+            conn.prepare_cached("INSERT OR REPLACE INTO trigrams (k, entries) VALUES (?1, ?2)")?;
         let mut delete = conn.prepare_cached("DELETE FROM trigrams WHERE k = ?1")?;
         let mut postings = Vec::new();
         let mut encoded = Vec::new();
@@ -557,7 +562,12 @@ impl Pending {
                     }
                     if !postings.is_empty() {
                         encode_into(&postings, base, &mut encoded);
-                        put_entry(&mut entries_buf, is_latin1, row[0].trigram.subkey(), &encoded);
+                        put_entry(
+                            &mut entries_buf,
+                            is_latin1,
+                            row[0].trigram.subkey(),
+                            &encoded,
+                        );
                     }
                 }
             }
@@ -768,10 +778,9 @@ pub(crate) fn candidates(conn: &Connection, literal: &str) -> Result<IntMap<i64,
                 }
                 continue 'blocks;
             };
-            let entries = row
-                .get_ref(0)?
-                .as_blob()
-                .map_err(|_| Error::failure("corrupt trigram row; run `lantern index --rebuild`"))?;
+            let entries = row.get_ref(0)?.as_blob().map_err(|_| {
+                Error::failure("corrupt trigram row; run `lantern index --rebuild`")
+            })?;
             let Some(bytes) = find_entry(entries, need.trigram)? else {
                 if !ordered && idx > 0 {
                     needs.swap(0, idx);
@@ -816,12 +825,7 @@ pub(crate) fn candidates(conn: &Connection, literal: &str) -> Result<IntMap<i64,
     Ok(found)
 }
 
-fn decode_first(
-    bytes: &[u8],
-    base: i64,
-    need: &Need,
-    out: &mut Vec<(i64, u32)>,
-) -> Result<()> {
+fn decode_first(bytes: &[u8], base: i64, need: &Need, out: &mut Vec<(i64, u32)>) -> Result<()> {
     let corrupt = || Error::failure("corrupt trigram row; run `lantern index --rebuild`");
     out.clear();
     let mut at = 0;

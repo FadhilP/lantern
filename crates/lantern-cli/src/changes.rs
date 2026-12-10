@@ -422,7 +422,9 @@ impl Reader<'_> {
         let lines = &self.files[at].lines;
         let hunks: HashSet<u32> = entry.lines.iter().map(|&line| lines[line].hunk).collect();
         let place = |inner: usize| {
-            let place = self.moves.find(!added, &view.body(inner), at, &hunks, blobs)?;
+            let place = self
+                .moves
+                .find(!added, &view.body(inner), at, &hunks, blobs)?;
             Some(if added {
                 Move::From(place)
             } else {
@@ -866,7 +868,12 @@ impl<'a> Moves<'a> {
     }
 
     /// The spans of the definitions on one side of file `at`; none when it cannot be parsed.
-    fn spans(&self, at: usize, added: bool, known_blobs: &HashMap<String, Vec<u8>>) -> &HashSet<Span> {
+    fn spans(
+        &self,
+        at: usize,
+        added: bool,
+        known_blobs: &HashMap<String, Vec<u8>>,
+    ) -> &HashSet<Span> {
         self.spans[at][usize::from(added)].get_or_init(|| {
             let file = &self.files[at];
             let (path, side) = match added {
@@ -884,8 +891,7 @@ impl<'a> Moves<'a> {
                 }
                 _ => known_blobs,
             };
-            let Ok(Content::Text(text)) =
-                content(self.root, self.max_file_size, path, side, blobs)
+            let Ok(Content::Text(text)) = content(self.root, self.max_file_size, path, side, blobs)
             else {
                 return HashSet::new();
             };

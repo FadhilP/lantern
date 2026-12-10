@@ -93,7 +93,10 @@ fn open_read_only(path: &Path) -> Result<Option<Connection>> {
             path.display()
         )));
     }
-    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     Ok(Some(conn))
 }
 
